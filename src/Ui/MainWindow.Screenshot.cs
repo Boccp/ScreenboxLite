@@ -1,52 +1,117 @@
 using System;
 using System.Diagnostics;
-using System.IO;
-using System.Threading.Tasks;
+using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
-using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using ScreenboxLite.Core;
+using ScreenboxLite.Mpv;
 
 namespace ScreenboxLite.Ui
 {
     /// <summary>
-    /// ~ 键截图模式。
-    /// 进入时从 mpv 取当前帧的原始像素（视频原始分辨率），显示为冻结帧并在其上选框——
-    /// 所见即所得：保存的就是这张原始帧的裁剪，不经过屏幕缩放，也不会截到黑图。
-    /// 模式内滚轮/快捷键照常逐帧，帧落定后自动刷新冻结帧，选框保持不动。
+    /// ~ 键无损截图模式（v2.0.8 零泄漏、零 UI 阻塞架构）：
+    ///  1) 抓帧全程运行在独立后台单线程（_grabWorker），UI 线程 0ms 瞬时响应，彻底杜绝同步 mpv_command_ret 与 VO 窗口互锁导致的“无响应”；
+    ///  2) 采用双缓冲 RawFrameBuffer + 单一可复用 WriteableBitmap 原地更新纹理（WritePixels），滚轮换帧与 Tab 镜像实现零位图泄漏、零 LOH 大数组分配；
+    ///  3) 准星取色直接 O(1) 读取内存字节数组并复用单一画刷，消除高频鼠标移动下的 WIC COM 拷贝与未冻结画刷风暴；
+    ///  4) 裁剪与全帧保存直接提取独立紧凑像素块送入后台单队列写盘，绝不在内存中钉死原始全尺寸帧。
     /// </summary>
     internal sealed partial class MainWindow
     {
+        private static readonly DoubleCollection BlueprintDash = CreateFrozenDash(5, 3);
+
         private bool _shotActive;
+        private bool _hasFrozenFrame;
         private bool _videoMirrored;
-        private static bool _mpvGrabIncludesMirrorShader; // 由真实像素探测或默认确定
-        private static bool _mpvGrabMirrorProbed;
         private readonly CropSelection _crop = new CropSelection();
-        private BitmapSource _rawFrozen;
-        private bool _rawFrozenMirrored;
-        private BitmapSource _flippedFrozen;
-        private BitmapSource _frozen;
-        private int _grabGeneration;
-        private bool _grabInFlight;
-        private bool _grabPending;
+
+        // 双缓冲原始帧像素 + 单一可复用 GPU 纹理表面
+        private RawFrameBuffer _uiFrameBuf = new RawFrameBuffer();
+        private RawFrameBuffer _workerFrameBuf = new RawFrameBuffer();
+        private WriteableBitmap _frozenSurface;
+
+        // 独立单飞后台抓帧工作线程（严格合并连续请求，绝不阻塞 UI 线程）
+        private readonly object _grabSync = new object();
+        private readonly AutoResetEvent _grabWake = new AutoResetEvent(false);
+        private Thread _grabWorker;
+        private volatile bool _grabDisposed;
+        private int _grabReqId;
+        private int _grabHandledId;
+        private int _grabEpoch;
+        private bool _grabWantMirror;
+        private bool _grabForFullCapture;
+        private volatile bool _grabWorkerBusy;
+
         private bool _saveWhenReady;
         private string _lastSavedPath;
         private Rect _lastBounds = Rect.Empty;
 
+        // 放大镜脏检查缓存（消除静止或同像素微移时的重复文本格式化与画刷重设）
+        private readonly SolidColorBrush _magnifierSwatchBrush = new SolidColorBrush(Colors.Black);
+        private int _lastAimSx = -1;
+        private int _lastAimSy = -1;
+        private int _lastAimFw = -1;
+        private int _lastAimFh = -1;
+        private int _lastSwatchRgb = -1;
+
         internal bool IsShotFlipped { get { return _videoMirrored; } }
         internal bool IsVideoMirrored { get { return _videoMirrored; } }
-        internal BitmapSource FrozenFrameForTest { get { return _frozen; } }
+        internal BitmapSource FrozenFrameForTest { get { return _hasFrozenFrame ? _frozenSurface : null; } }
         internal string TempSaveFolderOverride;
+
+        private static DoubleCollection CreateFrozenDash(double a, double b)
+        {
+            var dc = new DoubleCollection(new double[] { a, b });
+            dc.Freeze();
+            return dc;
+        }
+
+        private void EnsureGrabWorker()
+        {
+            if (_grabWorker != null || _grabDisposed) return;
+            _grabWorker = new Thread(GrabWorkerLoop)
+            {
+                IsBackground = true,
+                Name = "mpv-shot-grab"
+            };
+            _grabWorker.Start();
+        }
+
+        private void DisposeGrabWorker()
+        {
+            _grabDisposed = true;
+            _grabWake.Set();
+            if (_grabWorker != null)
+            {
+                _grabWorker.Join(1000);
+                _grabWorker = null;
+            }
+            ReleaseFrozenBuffers();
+        }
+
+        internal void ReleaseFrozenBuffers()
+        {
+            _hasFrozenFrame = false;
+            if (_frozenImage != null) _frozenImage.Source = null;
+            if (_magnifierBrush != null) _magnifierBrush.ImageSource = null;
+            _frozenSurface = null;
+            lock (_grabSync)
+            {
+                _grabEpoch++;
+                _grabHandledId = _grabReqId;
+                if (_uiFrameBuf != null) _uiFrameBuf.Clear();
+                if (_workerFrameBuf != null) _workerFrameBuf.Clear();
+            }
+        }
 
         private void HandleTilde()
         {
             if (_player.CurrentPath == null || !_player.HasVideo)
             {
-                ShowToast("请先打开一个视频文件再按 ~ 截图");
+                ShowToast("请先打开视频");
                 return;
             }
             if (!_shotActive)
@@ -54,8 +119,8 @@ namespace ScreenboxLite.Ui
                 EnterScreenshotMode();
                 return;
             }
-            // 模式内再按 ~：确认保存（若帧还在落定/刷新，等它完成后自动保存）
-            if (_nav.Busy || _grabInFlight)
+            // 模式内再按 ~：确认保存（若帧还在落定或首次/换帧抓图尚未就绪，等它完成后自动保存）
+            if (_nav.Busy || !_hasFrozenFrame || IsGrabPendingOrBusy())
             {
                 _saveWhenReady = true;
                 return;
@@ -63,51 +128,56 @@ namespace ScreenboxLite.Ui
             SaveCurrentSelection();
         }
 
+        private bool IsGrabPendingOrBusy()
+        {
+            lock (_grabSync)
+            {
+                return _grabWorkerBusy || _grabReqId != _grabHandledId;
+            }
+        }
+
         private void EnterScreenshotMode()
         {
             if (!_player.Paused) _player.SetPause(true);
-            bool grabMirrored;
-            BitmapSource frame;
-            using (Perf.Measure("shot.grab.enter"))
-            {
-                frame = GrabFrameTrackingMirror(out grabMirrored);
-            }
-            if (frame == null)
-            {
-                ShowToast("截取画面失败，请稍后重试");
-                return;
-            }
-            // 继承当前播放态已有的水平翻转状态，进出截图模式与保存后均保持不重置
-            SetRawFrozen(frame, grabMirrored);
-            UpdateShotFlipUi();
 
             _shotActive = true;
-            _grabPending = false;
+            _hasFrozenFrame = false;
             _saveWhenReady = false;
+            _lastAimSx = -1;
+            _lastAimSy = -1;
             _crop.Reset();
             CloseHistoryPopup();
             HideHoverPopup();
-            _frozenImage.Visibility = Visibility.Visible;
+
             _overlayRoot.Visibility = Visibility.Visible;
             _topScreenshotBar.Visibility = Visibility.Visible;
             _bottomBar.IsHitTestVisible = false;
             _bottomBar.Opacity = 0.52;
-            UpdateVideoVisibility(); // 隐藏原生视频窗口，露出冻结帧
+            UpdateShotFlipUi();
+            // 首帧抓取完成前（约 3~10ms）暂不隐藏原生暂停画面，彻底消除进模式瞬间的黑闪与 UI 卡顿
+            UpdateVideoVisibility();
             _lastBounds = VideoRect();
             RenderSelection();
             FocusMain();
             UpdateShotShield();
+            StartOutsideMouseTracking();
             UpdateAim(Mouse.GetPosition(_overlayRoot));
-            // 正在导航（如滚轮刚滚过）时，落定后会再刷新一次
-            if (_nav.Busy) _grabGeneration++;
+
+            RequestAsyncGrab(false);
         }
 
         private void ExitScreenshotMode()
         {
+            StopOutsideMouseTracking();
             if (_overlayRoot.IsMouseCaptured) _overlayRoot.ReleaseMouseCapture();
             _shotActive = false;
-            _grabPending = false;
+            _hasFrozenFrame = false;
             _saveWhenReady = false;
+            lock (_grabSync)
+            {
+                // 取消尚未完成的普通预览抓帧请求（保留“截全帧”请求）
+                if (!_grabForFullCapture) _grabHandledId = _grabReqId;
+            }
             HideShotShield();
             _crop.Reset();
             HideSelectionVisuals();
@@ -116,101 +186,169 @@ namespace ScreenboxLite.Ui
             _bottomBar.IsHitTestVisible = true;
             _bottomBar.Opacity = 1.0;
             UpdateShotFlipUi();
-            UpdateVideoVisibility();
             _frozenImage.Visibility = Visibility.Collapsed;
-            _frozenImage.Source = null;
-            _magnifierBrush.ImageSource = null;
-            _rawFrozen = null;
-            _flippedFrozen = null;
-            _frozen = null;
+            UpdateVideoVisibility();
             FocusMain();
         }
 
-        /// <summary>抓帧并精确记录该原始帧是否已包含 GPU 镜像着色器效果（首次镜像抓帧时自动比对探测一次，零猜测）。</summary>
-        private BitmapSource GrabFrameTrackingMirror(out bool alreadyMirrored)
+        /// <summary>请求后台单飞线程抓取最新视频帧（多次连发自动合并为最新一次）。</summary>
+        private void RequestAsyncGrab(bool fullCaptureImmediateSave)
         {
-            bool playerMirrored = _player != null && _player.IsHorizontalMirrored;
-            if (!playerMirrored)
+            if (_grabDisposed || _player == null) return;
+            EnsureGrabWorker();
+            lock (_grabSync)
             {
-                alreadyMirrored = false;
-                return _player.GrabFrame();
+                _grabReqId++;
+                _grabWantMirror = _videoMirrored;
+                if (fullCaptureImmediateSave) _grabForFullCapture = true;
             }
-            if (!_mpvGrabMirrorProbed)
+            _grabWake.Set();
+        }
+
+        private void GrabWorkerLoop()
+        {
+            while (!_grabDisposed)
             {
-                BitmapSource withShader = _player.GrabFrame();
-                _player.SetHorizontalMirror(false);
-                BitmapSource withoutShader = _player.GrabFrame();
-                _player.SetHorizontalMirror(true);
-                if (!IsCenterRowSymmetric(withoutShader))
+                _grabWake.WaitOne(250);
+                if (_grabDisposed) break;
+
+                int reqId;
+                int epoch;
+                bool wantMirror;
+                bool forFullCapture;
+                RawFrameBuffer targetBuf;
+                lock (_grabSync)
                 {
-                    _mpvGrabIncludesMirrorShader = !AreBitmapsIdenticalSample(withShader, withoutShader);
-                    _mpvGrabMirrorProbed = true;
+                    if (_grabReqId == _grabHandledId && !_grabForFullCapture)
+                        continue;
+                    reqId = _grabReqId;
+                    _grabHandledId = reqId;
+                    epoch = _grabEpoch;
+                    wantMirror = _grabWantMirror;
+                    forFullCapture = _grabForFullCapture;
+                    _grabForFullCapture = false;
+                    _grabWorkerBusy = true;
+                    targetBuf = _workerFrameBuf;
                 }
-                alreadyMirrored = _mpvGrabIncludesMirrorShader;
-                return withShader;
+
+                var sw = Stopwatch.StartNew();
+                bool ok = false;
+                try
+                {
+                    if (_player != null && !_grabDisposed)
+                    {
+                        ok = _player.GrabFrameInto(targetBuf, wantMirror);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Log.Warn(ex, "后台抓帧异常");
+                }
+                double elapsedMs = sw.Elapsed.TotalMilliseconds;
+
+                if (_grabDisposed) break;
+
+                Dispatcher.BeginInvoke(DispatcherPriority.Normal, new Action(() =>
+                {
+                    bool hasNewer;
+                    bool staleEpoch;
+                    RawFrameBuffer readyBuf = null;
+                    lock (_grabSync)
+                    {
+                        _grabWorkerBusy = false;
+                        staleEpoch = (epoch != _grabEpoch);
+                        hasNewer = (_grabReqId != reqId) || _grabForFullCapture;
+                        if (!staleEpoch && ok && targetBuf.IsValid)
+                        {
+                            // O(1) 交换前后缓冲区指针，全程零大数组重分配
+                            readyBuf = _workerFrameBuf;
+                            _workerFrameBuf = _uiFrameBuf;
+                            _uiFrameBuf = readyBuf;
+                        }
+                    }
+                    if (hasNewer) _grabWake.Set();
+                    if (staleEpoch) return;
+
+                    Perf.Record("shot.grab.async", elapsedMs);
+                    OnGrabCompletedOnUi(ok && readyBuf != null, forFullCapture, hasNewer);
+                }));
             }
-            alreadyMirrored = _mpvGrabIncludesMirrorShader;
-            return _player.GrabFrame();
         }
 
-        private static bool IsCenterRowSymmetric(BitmapSource bmp)
+        private void OnGrabCompletedOnUi(bool ok, bool forFullCapture, bool hasNewer)
         {
-            if (bmp == null || bmp.PixelWidth < 4 || bmp.PixelHeight < 1) return true;
-            int w = bmp.PixelWidth;
-            int[] row = new int[w];
-            bmp.CopyPixels(new Int32Rect(0, bmp.PixelHeight / 2, w, 1), row, w * 4, 0);
-            for (int l = 0, r = w - 1; l < r; l++, r--)
+            if (forFullCapture)
             {
-                if ((row[l] & 0xFFFFFF) != (row[r] & 0xFFFFFF)) return false;
+                if (!ok || !_uiFrameBuf.IsValid)
+                {
+                    ShowToast("截取画面失败");
+                }
+                else
+                {
+                    if (_uiFrameBuf.IsMirrored != _videoMirrored)
+                        _uiFrameBuf.FlipHorizontalInPlace();
+                    int cw, ch, cStride;
+                    byte[] fullBytes = ScreenshotWriter.ExtractCroppedBgr32(
+                        _uiFrameBuf.Pixels, _uiFrameBuf.Width, _uiFrameBuf.Height, _uiFrameBuf.Stride, null,
+                        out cw, out ch, out cStride);
+                    SaveCroppedBytes(fullBytes, cw, ch, cStride);
+                }
             }
-            return true;
-        }
 
-        private static bool AreBitmapsIdenticalSample(BitmapSource a, BitmapSource b)
-        {
-            if (a == null || b == null) return true;
-            if (a.PixelWidth != b.PixelWidth || a.PixelHeight != b.PixelHeight || a.PixelWidth < 2) return true;
-            int w = a.PixelWidth, h = a.PixelHeight;
-            int y = h / 2;
-            byte[] rowA = new byte[w * 4];
-            byte[] rowB = new byte[w * 4];
-            a.CopyPixels(new Int32Rect(0, y, w, 1), rowA, w * 4, 0);
-            b.CopyPixels(new Int32Rect(0, y, w, 1), rowB, w * 4, 0);
-            for (int i = 0; i < rowA.Length; i++)
+            if (!_shotActive) return;
+
+            if (!ok || !_uiFrameBuf.IsValid)
             {
-                if (rowA[i] != rowB[i]) return false;
-            }
-            return true;
-        }
-
-        private void SetRawFrozen(BitmapSource rawFrame, bool rawIsAlreadyMirrored)
-        {
-            _rawFrozen = rawFrame;
-            _rawFrozenMirrored = rawIsAlreadyMirrored;
-            _flippedFrozen = null;
-            ApplyFrozenView();
-        }
-
-        private void ApplyFrozenView()
-        {
-            if (_rawFrozen == null)
-            {
-                _frozen = null;
-                _frozenImage.Source = null;
-                _magnifierBrush.ImageSource = null;
+                if (!hasNewer && !_hasFrozenFrame)
+                {
+                    ExitScreenshotMode();
+                    ShowToast("截取画面失败，请稍后重试");
+                }
                 return;
             }
-            if (_videoMirrored != _rawFrozenMirrored)
+
+            // 若抓帧在途期间用户刚按过 Tab 切换镜像，原位翻转对齐最新方向
+            if (_uiFrameBuf.IsMirrored != _videoMirrored)
             {
-                if (_flippedFrozen == null) _flippedFrozen = ScreenshotWriter.FlipHorizontal(_rawFrozen);
-                _frozen = _flippedFrozen;
+                _uiFrameBuf.FlipHorizontalInPlace();
             }
-            else
+
+            Rect before = VideoRect();
+            UploadUiBufferToFrozenSurface();
+            _hasFrozenFrame = true;
+            _frozenImage.Visibility = Visibility.Visible;
+            UpdateVideoVisibility(); // 冻结帧已就绪，无缝隐藏原生视频窗口
+
+            Rect after = VideoRect();
+            if (_lastBounds.IsEmpty) _lastBounds = after;
+            else if (before != after) _crop.Rescale(before, after);
+            _lastBounds = after;
+
+            RenderSelection();
+            _lastAimSx = -1; // 新帧像素已更新，强制刷新放大镜光标点色值
+            UpdateAim(Mouse.GetPosition(_overlayRoot));
+
+            if (!hasNewer && _saveWhenReady && !_nav.Busy)
             {
-                _frozen = _rawFrozen;
+                _saveWhenReady = false;
+                SaveCurrentSelection();
             }
-            _frozenImage.Source = _frozen;
-            _magnifierBrush.ImageSource = _frozen;
+        }
+
+        private void UploadUiBufferToFrozenSurface()
+        {
+            if (!_uiFrameBuf.IsValid) return;
+            int w = _uiFrameBuf.Width;
+            int h = _uiFrameBuf.Height;
+            if (_frozenSurface == null || _frozenSurface.PixelWidth != w || _frozenSurface.PixelHeight != h)
+            {
+                _frozenSurface = new WriteableBitmap(w, h, 96, 96, PixelFormats.Bgr32, null);
+            }
+            _frozenSurface.WritePixels(new Int32Rect(0, 0, w, h), _uiFrameBuf.Pixels, _uiFrameBuf.Stride, 0);
+            if (!ReferenceEquals(_frozenImage.Source, _frozenSurface))
+                _frozenImage.Source = _frozenSurface;
+            if (!ReferenceEquals(_magnifierBrush.ImageSource, _frozenSurface))
+                _magnifierBrush.ImageSource = _frozenSurface;
         }
 
         /// <summary>切换视频文件时重置水平翻转状态（保存截图与退出截图模式不重置）。</summary>
@@ -227,23 +365,30 @@ namespace ScreenboxLite.Ui
         {
             if (_player == null || _player.CurrentPath == null || !_player.HasVideo)
             {
-                ShowToast("请先打开一个视频文件再按 Tab 水平镜像");
+                ShowToast("请先打开视频");
                 return;
             }
             _videoMirrored = !_videoMirrored;
             _player.SetHorizontalMirror(_videoMirrored);
+            lock (_grabSync)
+            {
+                _grabWantMirror = _videoMirrored;
+            }
             UpdateShotFlipUi();
 
-            if (_shotActive && _rawFrozen != null)
+            if (_shotActive && _hasFrozenFrame && _uiFrameBuf.IsValid)
             {
-                ApplyFrozenView();
+                if (_uiFrameBuf.IsMirrored != _videoMirrored)
+                {
+                    _uiFrameBuf.FlipHorizontalInPlace();
+                    UploadUiBufferToFrozenSurface();
+                }
                 _crop.MirrorHorizontal(VideoRect());
                 RenderSelection();
+                _lastAimSx = -1;
                 UpdateAim(Mouse.GetPosition(_overlayRoot));
             }
-            ShowToast(_videoMirrored
-                ? "↔ 已开启水平镜像（播放与截图同步保持，切换视频或关闭软件后自动还原）"
-                : "↔ 已关闭水平镜像，恢复原始画面方向");
+            ShowToast(_videoMirrored ? "已开启水平镜像" : "已关闭水平镜像");
         }
 
         private void UpdateShotFlipUi()
@@ -268,105 +413,62 @@ namespace ScreenboxLite.Ui
             }
         }
 
-        /// <summary>
-        /// 模式内帧落定后，以严格“单飞合并”方式在后台重新取帧（同一时刻最多 1 个 screenshot-raw 在途，
-        /// 彻底杜绝快速滚轮时数十个并发 GPU 回读冲垮 vo_gpu_next 导致卡顿）。
-        /// </summary>
+        /// <summary>模式内帧落定后，通知后台单飞抓帧线程刷新当前冻结帧。</summary>
         private void RefreshFrozenFrameAsync()
         {
-            _grabGeneration++;
             if (!_shotActive) return;
-            if (_grabInFlight)
-            {
-                _grabPending = true;
-                return;
-            }
-            StartSingleGrab();
+            RequestAsyncGrab(false);
         }
 
-        private void StartSingleGrab()
+        private static bool SameNormalizedRect(Rect? a, Rect b)
         {
-            if (!_shotActive) return;
-            _grabInFlight = true;
-            _grabPending = false;
-            int gen = _grabGeneration;
-            bool grabMirrored = _mpvGrabIncludesMirrorShader && _player != null && _player.IsHorizontalMirrored;
-            var sw = Stopwatch.StartNew();
-            Task.Factory.StartNew(() => _player.GrabFrame()).ContinueWith(t =>
-            {
-                Dispatcher.BeginInvoke(DispatcherPriority.Render, new Action(() =>
-                {
-                    _grabInFlight = false;
-                    Perf.Record("shot.grab.refresh", sw.Elapsed.TotalMilliseconds);
-                    if (!_shotActive)
-                    {
-                        _grabPending = false;
-                        return;
-                    }
-                    if (_grabPending || gen != _grabGeneration)
-                    {
-                        StartSingleGrab();
-                        return;
-                    }
-                    if (t.Exception == null && t.Result != null)
-                    {
-                        Rect before = VideoRect();
-                        SetRawFrozen(t.Result, grabMirrored);
-                        Rect after = VideoRect();
-                        if (before != after) _crop.Rescale(before, after);
-                        RenderSelection();
-                        UpdateAim(Mouse.GetPosition(_overlayRoot));
-                    }
-                    if (_saveWhenReady && !_nav.Busy)
-                    {
-                        _saveWhenReady = false;
-                        SaveCurrentSelection();
-                    }
-                }));
-            }, TaskScheduler.Default);
+            if (!a.HasValue) return false;
+            Rect r = a.Value;
+            return Math.Abs(r.X - b.X) < 1e-6 &&
+                   Math.Abs(r.Y - b.Y) < 1e-6 &&
+                   Math.Abs(r.Width - b.Width) < 1e-6 &&
+                   Math.Abs(r.Height - b.Height) < 1e-6;
         }
 
         private void SaveCurrentSelection()
         {
+            if (!_hasFrozenFrame || !_uiFrameBuf.IsValid) return;
             Rect? norm = _crop.Normalized(VideoRect());
-            if (norm.HasValue)
+            if (norm.HasValue && !SameNormalizedRect(_settings.LastCrop, norm.Value))
             {
                 _settings.LastCrop = norm.Value;
                 _settings.Save();
             }
-            SaveBitmap(ScreenshotWriter.Crop(_frozen, norm));
+
+            int cw, ch, cStride;
+            byte[] croppedBytes = ScreenshotWriter.ExtractCroppedBgr32(
+                _uiFrameBuf.Pixels, _uiFrameBuf.Width, _uiFrameBuf.Height, _uiFrameBuf.Stride, norm,
+                out cw, out ch, out cStride);
+
             ExitScreenshotMode();
+            SaveCroppedBytes(croppedBytes, cw, ch, cStride);
         }
 
-        /// <summary>“跳转并全屏截图”：直接保存整帧（自动遵循当前水平镜像状态），不进入截图模式。</summary>
+        /// <summary>“跳转并全屏截图”：异步抓帧并直接保存整帧（自动遵循当前水平镜像状态），绝不阻塞 UI 线程。</summary>
         private void CaptureFullFrameNow()
         {
-            bool grabMirrored;
-            BitmapSource frame = GrabFrameTrackingMirror(out grabMirrored);
-            if (frame == null)
-            {
-                ShowToast("截取画面失败");
-                return;
-            }
-            if (_videoMirrored != grabMirrored)
-                frame = ScreenshotWriter.FlipHorizontal(frame);
-            SaveBitmap(frame);
+            RequestAsyncGrab(true);
         }
 
-        private void SaveBitmap(BitmapSource bmp)
+        private void SaveCroppedBytes(byte[] pixels, int width, int height, int stride)
         {
-            if (bmp == null) return;
+            if (pixels == null || width <= 0 || height <= 0) return;
             try
             {
                 string folder = !string.IsNullOrEmpty(TempSaveFolderOverride) ? TempSaveFolderOverride : _settings.SaveFolderPath;
-                ShotHistoryItem item = CreateAndSaveHistoryItem(bmp, folder);
+                ShotHistoryItem item = CreateAndSaveHistoryItemFromBgr32(pixels, width, height, stride, folder);
                 _lastSavedPath = item.FilePath;
-                ShowToast("✔ 已保存截图: " + item.FileName + "（已加入底栏历史截图队列）");
+                ShowToast("已保存 " + item.FileName);
             }
             catch (Exception ex)
             {
                 Log.Warn(ex, "截图保存失败");
-                ShowToast("截图保存失败: " + ex.Message);
+                ShowToast("保存失败：" + ex.Message);
             }
         }
 
@@ -376,8 +478,8 @@ namespace ScreenboxLite.Ui
         private Rect VideoRect()
         {
             double cw = _stage.ActualWidth, ch = _stage.ActualHeight;
-            int fw = _frozen != null ? _frozen.PixelWidth : _player.VideoWidth;
-            int fh = _frozen != null ? _frozen.PixelHeight : _player.VideoHeight;
+            int fw = (_hasFrozenFrame && _uiFrameBuf.IsValid) ? _uiFrameBuf.Width : _player.VideoWidth;
+            int fh = (_hasFrozenFrame && _uiFrameBuf.IsValid) ? _uiFrameBuf.Height : _player.VideoHeight;
             if (cw <= 0 || ch <= 0 || fw <= 0 || fh <= 0) return new Rect(0, 0, Math.Max(1, cw), Math.Max(1, ch));
             double s = Math.Min(cw / fw, ch / fh);
             double w = fw * s, h = fh * s;
@@ -417,14 +519,12 @@ namespace ScreenboxLite.Ui
             switch (_crop.Back())
             {
                 case CropBackResult.RevertedAdjust:
-                    ShowToast("已取消本次边框调整，恢复调整前裁剪框");
+                    ShowToast("已撤销选框调整");
                     break;
                 case CropBackResult.Cleared:
-                    ShowToast("已返回上一步（取消当前框选），可重新选框或再按右键退出截图模式");
                     break;
                 default:
                     ExitScreenshotMode();
-                    ShowToast("已退出截图模式");
                     return;
             }
             _overlayRoot.Cursor = Cursors.None;
@@ -436,13 +536,12 @@ namespace ScreenboxLite.Ui
             if (!_shotActive) return;
             if (!_settings.LastCrop.HasValue)
             {
-                ShowToast("暂无上次裁剪框记录，请先框选一次");
+                ShowToast("暂无上次选框记录");
                 return;
             }
             if (_crop.Restore(_settings.LastCrop.Value, VideoRect()))
             {
                 RenderSelection();
-                ShowToast("已恢复上次裁剪框范围（可拖动边框/内部微调，按 ~ 确认裁剪保存）");
             }
         }
 
@@ -470,10 +569,11 @@ namespace ScreenboxLite.Ui
             _selectionShape.Height = r.Height;
             _selectionShape.Stroke = bp ? Theme.Blueprint : Theme.Accent;
             _selectionShape.Fill = bp ? Theme.BlueprintFill : Theme.SelectionFill;
-            _selectionShape.StrokeDashArray = bp ? new DoubleCollection(new double[] { 5, 3 }) : null;
+            _selectionShape.StrokeDashArray = bp ? BlueprintDash : null;
             _selectionShape.Visibility = Visibility.Visible;
 
-            int fw = _frozen != null ? _frozen.PixelWidth : 0, fh = _frozen != null ? _frozen.PixelHeight : 0;
+            int fw = (_hasFrozenFrame && _uiFrameBuf.IsValid) ? _uiFrameBuf.Width : _player.VideoWidth;
+            int fh = (_hasFrozenFrame && _uiFrameBuf.IsValid) ? _uiFrameBuf.Height : _player.VideoHeight;
             int pw = b.Width > 0 ? (int)Math.Round(r.Width / b.Width * fw) : 0;
             int ph = b.Height > 0 ? (int)Math.Round(r.Height / b.Height * fh) : 0;
             _sizeText.Text = bp ? string.Format("蓝图: {0} × {1} px (再点左键落地)", pw, ph) : string.Format("{0} × {1} px (按 ~ 确认裁剪)", pw, ph);
@@ -483,16 +583,27 @@ namespace ScreenboxLite.Ui
 
             bool handles = _crop.ShowHandles;
             double cx = r.Left + r.Width / 2, cy = r.Top + r.Height / 2;
-            Point[] pts =
+            double hx0 = r.Left - 4, hxc = cx - 4, hx1 = r.Right - 4;
+            double hy0 = r.Top - 4, hyc = cy - 4, hy1 = r.Bottom - 4;
+
+            SetHandle(0, hx0, hy0, handles);
+            SetHandle(1, hxc, hy0, handles);
+            SetHandle(2, hx1, hy0, handles);
+            SetHandle(3, hx1, hyc, handles);
+            SetHandle(4, hx1, hy1, handles);
+            SetHandle(5, hxc, hy1, handles);
+            SetHandle(6, hx0, hy1, handles);
+            SetHandle(7, hx0, hyc, handles);
+        }
+
+        private void SetHandle(int idx, double left, double top, bool visible)
+        {
+            var h = _handles[idx];
+            h.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
+            if (visible)
             {
-                new Point(r.Left, r.Top), new Point(cx, r.Top), new Point(r.Right, r.Top), new Point(r.Right, cy),
-                new Point(r.Right, r.Bottom), new Point(cx, r.Bottom), new Point(r.Left, r.Bottom), new Point(r.Left, cy)
-            };
-            for (int i = 0; i < 8; i++)
-            {
-                _handles[i].Visibility = handles ? Visibility.Visible : Visibility.Collapsed;
-                Canvas.SetLeft(_handles[i], pts[i].X - 4);
-                Canvas.SetTop(_handles[i], pts[i].Y - 4);
+                Canvas.SetLeft(h, left);
+                Canvas.SetTop(h, top);
             }
         }
 
@@ -507,12 +618,13 @@ namespace ScreenboxLite.Ui
             if (_overlayRoot.Cursor != c) _overlayRoot.Cursor = c;
         }
 
-        /// <summary>准星、十字线与像素放大镜（坐标钳制在画面内）。</summary>
+        /// <summary>准星、十字线与像素放大镜（O(1) 内存数组直读色值，零 WIC 拷贝、零画刷重分配）。</summary>
         private void UpdateAim(Point pos)
         {
             double ow = _overlayRoot.ActualWidth, oh = _overlayRoot.ActualHeight;
-            if (!_shotActive || _frozen == null || ow <= 0 || oh <= 0) return;
+            if (!_shotActive || ow <= 0 || oh <= 0) return;
             Rect b = VideoRect();
+            if (b.Width <= 0 || b.Height <= 0) return;
             double x = Clamp(pos.X, b.Left, b.Right), y = Clamp(pos.Y, b.Top, b.Bottom);
 
             _aimH.X1 = b.Left; _aimH.X2 = b.Right; _aimH.Y1 = y; _aimH.Y2 = y;
@@ -524,24 +636,42 @@ namespace ScreenboxLite.Ui
             Canvas.SetLeft(_magnifier, x + off + lw > ow ? Math.Max(4, x - off - lw) : x + off);
             Canvas.SetTop(_magnifier, y + off + lh > oh ? Math.Max(4, y - off - lh) : y + off);
 
-            int fw = _frozen.PixelWidth, fh = _frozen.PixelHeight;
+            if (!_hasFrozenFrame || !_uiFrameBuf.IsValid)
+            {
+                _magnifier.Visibility = Visibility.Hidden;
+                return;
+            }
+            if (_magnifier.Visibility != Visibility.Visible)
+                _magnifier.Visibility = Visibility.Visible;
+
+            int fw = _uiFrameBuf.Width, fh = _uiFrameBuf.Height;
             int sx = (int)Clamp(Math.Floor((x - b.X) / b.Width * fw), 0, fw - 1);
             int sy = (int)Clamp(Math.Floor((y - b.Y) / b.Height * fh), 0, fh - 1);
+            if (sx == _lastAimSx && sy == _lastAimSy && fw == _lastAimFw && fh == _lastAimFh)
+                return;
+
+            _lastAimSx = sx;
+            _lastAimSy = sy;
+            _lastAimFw = fw;
+            _lastAimFh = fh;
+
             // 放大 5 倍：取以光标像素为中心的 28×28 像素区域（冻结帧 96dpi，DIP = 像素）
             _magnifierBrush.Viewbox = new Rect(sx + 0.5 - 14, sy + 0.5 - 14, 28, 28);
             _magnifierCoord.Text = string.Format("X: {0}, Y: {1}  ({2}×{3})", sx, sy, fw, fh);
 
-            var px = new byte[4];
-            try
+            int pOff = sy * _uiFrameBuf.Stride + sx * 4;
+            if (pOff >= 0 && pOff + 2 < _uiFrameBuf.Pixels.Length)
             {
-                _frozen.CopyPixels(new Int32Rect(sx, sy, 1, 1), px, 4, 0);
-                Color c = Color.FromRgb(px[2], px[1], px[0]);
-                _magnifierSwatch.Background = new SolidColorBrush(c);
-                _magnifierColor.Text = string.Format("#{0:X2}{1:X2}{2:X2}", c.R, c.G, c.B);
-            }
-            catch (ArgumentException)
-            {
-                // 坐标越界（窗口尺寸变化瞬间），下一次移动会恢复
+                byte blue = _uiFrameBuf.Pixels[pOff];
+                byte green = _uiFrameBuf.Pixels[pOff + 1];
+                byte red = _uiFrameBuf.Pixels[pOff + 2];
+                int rgb = (red << 16) | (green << 8) | blue;
+                if (rgb != _lastSwatchRgb)
+                {
+                    _lastSwatchRgb = rgb;
+                    _magnifierSwatchBrush.Color = Color.FromRgb(red, green, blue);
+                    _magnifierColor.Text = string.Format("#{0:X2}{1:X2}{2:X2}", red, green, blue);
+                }
             }
         }
 

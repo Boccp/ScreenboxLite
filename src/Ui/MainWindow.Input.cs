@@ -125,30 +125,39 @@ namespace ScreenboxLite.Ui
 
             _stage.SizeChanged += (s, e) => OnStageSizeChanged();
 
-            // 截图模式下鼠标移出窗口（到桌面）时，准星/选框仍需跟随
-            _outsideMouseTimer = new DispatcherTimer(DispatcherPriority.Input) { Interval = TimeSpan.FromMilliseconds(16) };
+            // 截图模式下鼠标移出窗口（到桌面/顶栏）时准星仍需跟随：仅在截图模式激活期间启动，且鼠标未动时零开销跳过
+            _outsideMouseTimer = new DispatcherTimer(DispatcherPriority.Input) { Interval = TimeSpan.FromMilliseconds(20) };
             _outsideMouseTimer.Tick += (s, e) =>
             {
-                if (!_shotActive || _overlayRoot.IsMouseOver || _overlayRoot.IsMouseCaptured) return;
+                if (!_shotActive)
+                {
+                    _outsideMouseTimer.Stop();
+                    return;
+                }
+                if (_overlayRoot.IsMouseOver || _overlayRoot.IsMouseCaptured) return;
                 try
                 {
                     var sp = System.Windows.Forms.Control.MousePosition;
+                    bool leftDown = (System.Windows.Forms.Control.MouseButtons & System.Windows.Forms.MouseButtons.Left) != 0;
+                    if (sp.X == _lastOutsideScreenX && sp.Y == _lastOutsideScreenY && leftDown == _lastOutsideLeftDown)
+                        return;
+                    _lastOutsideScreenX = sp.X;
+                    _lastOutsideScreenY = sp.Y;
+                    _lastOutsideLeftDown = leftDown;
                     Point p = _overlayRoot.PointFromScreen(new Point(sp.X, sp.Y));
-                    ShotMouseMove(p, (System.Windows.Forms.Control.MouseButtons & System.Windows.Forms.MouseButtons.Left) != 0);
+                    ShotMouseMove(p, leftDown);
                 }
                 catch (InvalidOperationException)
                 {
                     // 窗口尚未呈现
                 }
             };
-            _outsideMouseTimer.Start();
 
-            // 焦点自愈守卫：当主窗口处于前台且未在定点跳转框输入时，确保 Win32 键盘焦点与 WPF 焦点始终在主窗口
-            _focusGuardTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(200) };
+            // 焦点自愈守卫：仅在本进程主窗口处于前台且焦点意外悬空时轻量归位，绝不每 200ms 跨线程轮询 mpv 子窗口或使用 AttachThreadInput
+            _focusGuardTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(350) };
             _focusGuardTimer.Tick += (s, e) =>
             {
                 if (_inModalDialog || !IsActive || _mainHwnd == IntPtr.Zero) return;
-                if (_videoHost != null) _videoHost.DisableChildInput();
                 if (IsTypingInJumpBox()) return;
                 if (_speedCombo != null && _speedCombo.IsDropDownOpen) return;
                 if (GetForegroundWindow() == _mainHwnd && (GetFocus() != _mainHwnd || Keyboard.FocusedElement != this))
@@ -159,6 +168,24 @@ namespace ScreenboxLite.Ui
             _focusGuardTimer.Start();
         }
 
+        private int _lastOutsideScreenX = int.MinValue;
+        private int _lastOutsideScreenY = int.MinValue;
+        private bool _lastOutsideLeftDown;
+
+        private void StartOutsideMouseTracking()
+        {
+            _lastOutsideScreenX = int.MinValue;
+            _lastOutsideScreenY = int.MinValue;
+            if (_outsideMouseTimer != null && !_outsideMouseTimer.IsEnabled)
+                _outsideMouseTimer.Start();
+        }
+
+        private void StopOutsideMouseTracking()
+        {
+            if (_outsideMouseTimer != null && _outsideMouseTimer.IsEnabled)
+                _outsideMouseTimer.Stop();
+        }
+
         internal bool IsTypingInJumpBox()
         {
             return _jumpBox != null && _jumpBox.Focusable &&
@@ -166,7 +193,7 @@ namespace ScreenboxLite.Ui
         }
 
         /// <summary>
-        /// 同时恢复 Win32 真实键盘焦点（user32!SetFocus）与 WPF 逻辑焦点，并释放定点跳转框焦点锁定。
+        /// 恢复本线程 Win32 键盘焦点（user32!SetFocus）与 WPF 逻辑焦点，绝不调用跨线程 AttachThreadInput（防止与 mpv VO 线程或外部进程输入队列互锁无响应）。
         /// </summary>
         internal void FocusMain()
         {
@@ -180,42 +207,18 @@ namespace ScreenboxLite.Ui
             {
                 _mainHwnd = hwnd;
                 ImmAssociateContext(hwnd, IntPtr.Zero);
-
-                IntPtr currentFocus = GetFocus();
-                if (currentFocus != hwnd)
+                if (GetFocus() != hwnd)
                 {
-                    uint otherThread = 0;
-                    uint curThread = GetCurrentThreadId();
-                    if (currentFocus == IntPtr.Zero && GetForegroundWindow() == hwnd)
-                    {
-                        var gti = new GUITHREADINFO();
-                        gti.cbSize = Marshal.SizeOf(typeof(GUITHREADINFO));
-                        if (GetGUIThreadInfo(0, ref gti) && gti.hwndFocus != IntPtr.Zero && gti.hwndFocus != hwnd)
-                        {
-                            uint pid;
-                            otherThread = GetWindowThreadProcessId(gti.hwndFocus, out pid);
-                        }
-                    }
-
-                    bool attached = false;
-                    if (otherThread != 0 && otherThread != curThread)
-                    {
-                        attached = AttachThreadInput(otherThread, curThread, true);
-                    }
-                    try
-                    {
-                        SetFocus(hwnd);
-                    }
-                    finally
-                    {
-                        if (attached) AttachThreadInput(otherThread, curThread, false);
-                    }
+                    SetFocus(hwnd);
                 }
             }
 
-            FocusManager.SetFocusedElement(this, this);
-            Focus();
-            Keyboard.Focus(this);
+            if (!ReferenceEquals(FocusManager.GetFocusedElement(this), this))
+                FocusManager.SetFocusedElement(this, this);
+            if (!IsFocused)
+                Focus();
+            if (!ReferenceEquals(Keyboard.FocusedElement, this))
+                Keyboard.Focus(this);
         }
 
         // ======================= 物理按键与消息级快捷键（绕过输入法与子窗口） =======================

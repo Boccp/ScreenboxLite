@@ -1,12 +1,12 @@
 # ScreenboxLite v2 架构说明书与 Agent 接手开发指南
 
-## 一、 核心架构演进（v1 → v2.0.7）
+## 一、 核心架构演进（v1 → v2.0.8）
 
 - **v1 历史痛点**：单文件 `4,946` 行，底层依赖 WPF `MediaElement`（WMP/EVR）。因 `MediaElement` 不支持精确逐帧、不支持原生 AV1、硬件层无法直接抓图，v1 被迫叠加了大量外挂 `ffmpeg.exe` 进程补丁（AV1 整片转码 H.264、3.6 秒 MJPEG 环形管道、单帧 MJPEG 抓图、双 `MediaElement` 悬浮窗），仍然存在逐帧慢、长 GOP 卡顿、AV1 二次有损编码等问题。
 - **v2 彻底重构与演进**：拆分为 `src/` 下 22 个职责单一的模块，底层直接通过 P/Invoke 嵌入 **`libmpv-2.dll`（Client API 2.6）**：
-  - **主播放器 `MpvPlayer`**：`vo=gpu-next` + `gpu-api=d3d11` + `hwdec=auto-safe` + `hwdec-extra-frames=48`（防高频回退/抓帧表面耗尽）+ `hr-seek=yes` + `hr-seek-framedrop=yes` + `256MiB` 前后向 demuxer 缓存 + GLSL `HOOK MAIN` 零拷贝水平镜像着色器；
-  - **缩略图器 `MpvThumbnailer`**：独立 headless 软件渲染上下文（`mpv_render_context` SW 模式），`0.08s` 时间桶高密度按需提取 + 64 关键帧锚点瞬时兜底；
-  - **无损抓帧与单飞节流**：`screenshot-raw video bgr0` 直接从 `libmpv` 内存读取当前视频原始分辨率像素并冻结为 `BitmapSource`，配合单飞合并机制避免连续滚帧时并发 GPU 回读阻塞；
+  - **主播放器 `MpvPlayer`**：`vo=gpu-next` + `gpu-api=d3d11` + `hwdec=auto-safe` + `hwdec-extra-frames=48` + `hr-seek=yes` + `hr-seek-framedrop=yes` + `256MiB` 前后向 demuxer 缓存 + GLSL `HOOK MAIN` 零拷贝水平镜像着色器；UI 线程 100% 采用异步无锁命令与原子状态读取（`mpv_command_async` / `mpv_set_property_async` / `LiveTimePos`），彻底杜绝与 `vo_gpu_next` 宿主窗口跨线程互锁导致的「无响应」；
+  - **缩略图器 `MpvThumbnailer`**：独立 headless 软件渲染上下文（`mpv_render_context` SW 模式），仅在鼠标悬停时间轴时按需惰性唤醒解码，平时播放与连续截图期间零后台软解开销；
+  - **双缓冲抓帧与串行落盘**：独立后台抓帧线程 `mpv-shot-grab` 将 `screenshot-raw video bgr0` 写入双缓冲 `RawFrameBuffer`，通过单一可复用 `WriteableBitmap.WritePixels` 原地更新冻结帧纹理；裁剪保存与 `384px` 预览图解耦为独立字节数组（不通过 `CroppedBitmap` 链持有全尺寸原画帧），配合历史抽屉惰性分页（首屏 36 张、常驻缩略图封顶 48 张）避免长会话内存持续增长；
   - **现代暗色工作室界面 `Theme`**：纯 C# 代码构建圆角按钮、向上弹出暗色 `ComboBox`、暗色细滚动条与全套 `16×16` 像素对齐矢量几何图标，配合双行时间/帧号读数与多档宽度自适应折叠，彻底消除控件挤压遮挡与字体乱码。
 
 ---
@@ -27,7 +27,7 @@
      - 滚轮：逐帧进退（`Ctrl`/`Shift`+滚轮 `±1s`）；
      - `A` / `D`：按住 5 倍速快退/快进；`S+A` / `S+D` 或 `,` / `.`：单帧后退/前进；
      - `1` / `2` / `3`：前进 `5s / 20s / 60s`（按住 `E` 为后退）。
-3. **音量默认彻底锁零（`🔒 锁0`）**
+3. **音量默认锁 0（`锁0`）**
    - `Settings.VolumeZeroLocked` 默认 `true`，锁定时强制静音并拦截滑块、`↑/↓`、`M` 键，防止找帧时突发声音。
 4. **全屏防误点护盾与跨边缘纯视频像素钳制**
    - 截图模式下挂载紧贴主窗口正后方 Z 序的 `WS_EX_NOACTIVATE` 全屏透明护盾层并拦截窗口缩放边框，支持从顶底栏或屏幕外部桌面安心起笔拖拽，所有坐标经 `CropSelection` 严格钳制在纯视频有效区域内。

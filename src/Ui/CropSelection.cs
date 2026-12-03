@@ -85,10 +85,10 @@ namespace ScreenboxLite.Ui
                 {
                     Current = ClampRect(r, bounds);
                     HasSelection = true;
-                    return "裁剪框已落地：可拖动边框微调，或按 ~ 键确认裁剪保存";
+                    return null;
                 }
                 Reset();
-                return "已返回上一步（取消当前框选），可重新选框或再按右键退出截图模式";
+                return null;
             }
 
             if (HasSelection && Mode == CropMode.None)
@@ -157,13 +157,13 @@ namespace ScreenboxLite.Ui
                 Mode = CropMode.TwoClickBlueprint;
                 HasSelection = false;
                 Current = Normalize(_start, p);
-                return "已定第一个起点：移动鼠标预览蓝图，再次单击左键落地裁剪框";
+                return null;
             }
             Mode = CropMode.None;
             if (Current.Width >= MinSize && Current.Height >= MinSize)
             {
                 HasSelection = true;
-                return "裁剪框已就绪：可拖动边框微调，按 ~ 键确认裁剪保存";
+                return null;
             }
             Reset();
             return null;

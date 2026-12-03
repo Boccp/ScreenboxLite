@@ -96,7 +96,7 @@ $Repos = @(
                 $sc = $sh.CreateShortcut($lnk1)
                 $sc.TargetPath = Join-Path $toolsDir 'dsh-gallery-explorer.exe'
                 $sc.WorkingDirectory = $toolsDir
-                $sc.Description = 'DSH 画师素材库与归档文件管理器 v2'
+                $sc.Description = 'DSH 素材库管理器'
                 $sc.Save()
             }
         }
@@ -199,7 +199,7 @@ function Invoke-Deploy($r) {
     & $r.Build $r.Dir
     Write-Step '  部署到本机 ...'
     & $r.Deploy $r.Dir
-    Write-Step "  ✅ $($r.Title) v$(Get-Version $r.Dir) 已部署" 'Green'
+    Write-Step "  $($r.Title) v$(Get-Version $r.Dir) 已部署" 'Green'
 }
 
 function Invoke-Push($r) {
@@ -231,7 +231,7 @@ function Invoke-Push($r) {
     }
     Publish-Release $r
     & $r.Deploy $d
-    Write-Step "  ✅ $($r.Title) v$(Get-Version $d) 发布并部署完成" 'Green'
+    Write-Step "  $($r.Title) v$(Get-Version $d) 发布并部署完成" 'Green'
 }
 
 # version.txt 对应的 tag 不存在或 Release 附件缺失时：打 tag、建/查 Release、断点补传安装包
@@ -243,7 +243,16 @@ function Publish-Release($r) {
     try {
         $remoteTag = Invoke-Git $d @('ls-remote', '--tags', 'origin', "refs/tags/$tag")
         $localTag = & git -C $d tag -l $tag 2>$null
-        $notes = (& git -C $d log --pretty='- %s' -10 2>$null | Out-String)
+        $prevTag = @(& git -C $d tag -l 'v*' --sort=-version:refname 2>$null | Where-Object { $_ -and $_.Trim() -ne $tag }) | Select-Object -First 1
+        $range = if ($prevTag) { "$prevTag..HEAD" } else { '-10' }
+        $rawLines = @(& git -C $d log $range --pretty='%s' 2>$null | Where-Object {
+            $t = $_.Trim()
+            $t -and $t -notmatch '^(Sync update|Release & sync|更新 v\d)'
+        })
+        if ($rawLines.Count -eq 0) {
+            $rawLines = @(& git -C $d log -1 --pretty='%s' 2>$null | Where-Object { $_.Trim() })
+        }
+        $notes = ($rawLines | ForEach-Object { "- $($_.Trim())" }) -join "`n"
     } finally {
         $ErrorActionPreference = $prevEap
     }
@@ -370,7 +379,7 @@ function Run([string]$act) {
                 'deploy' { Invoke-Deploy $r }
             }
         } catch {
-            Write-Step "  ⛔ $($r.Title)：$($_.Exception.Message)" 'Red'
+            Write-Step "  错误 - $($r.Title)：$($_.Exception.Message)" 'Red'
             exit 1
         }
         Write-Host ''

@@ -613,14 +613,24 @@ namespace ScreenboxLite
 
                 // 2) 开启 ~ 截图模式：继承已翻转状态，且冻结帧像素精确为左蓝右红（无漏翻、无双重翻转）
                 SendImeKey(mainHwnd, 0x29); // ScanTilde = 0x29 -> 进入截图模式
-                Pump(100);
+                var swGrab = Stopwatch.StartNew();
+                while (swGrab.ElapsedMilliseconds < 1200 && win.FrozenFrameForTest == null)
+                {
+                    Pump(20);
+                }
+                Pump(30);
                 Check(win.IsShotActive && win.IsVideoMirrored, "进入 ~ 截图模式继承已翻转状态");
                 Check(IsLeftBlueRightRed(win.FrozenFrameForTest), "镜像后进入 ~ 模式的冻结帧像素方向精确为左蓝右红");
 
                 // 3) 再次按 ~ 保存截图退出：截图后保持翻转不复原，且落盘 PNG 也是翻转后的左蓝右红
                 int histBefore = win.HistoryItemsForTest.Count;
                 SendImeKey(mainHwnd, 0x29); // ScanTilde -> 保存并退出截图模式
-                Pump(100);
+                var swSave = Stopwatch.StartNew();
+                while (swSave.ElapsedMilliseconds < 1200 && win.IsShotActive)
+                {
+                    Pump(20);
+                }
+                Pump(30);
                 Check(!win.IsShotActive, "再按 ~ 完成保存并退回播放态");
                 Check(win.IsVideoMirrored && win.PlayerControl.IsHorizontalMirrored, "保存截图后保持水平翻转不自动复原");
                 Check(win.HistoryItemsForTest.Count == histBefore + 1, "镜像截图成功计入历史队列");
@@ -641,10 +651,10 @@ namespace ScreenboxLite
 
                 // 4) 进入 ~ 模式后按 Esc 取消退出：同样保持翻转不复原
                 SendImeKey(mainHwnd, 0x29);
-                Pump(100);
+                Pump(80);
                 Check(win.IsShotActive, "二次进入 ~ 截图模式");
                 PostKey(mainHwnd, VK_ESCAPE, 0x01);
-                Pump(80);
+                Pump(60);
                 Check(!win.IsShotActive && win.IsVideoMirrored, "按 Esc 退出 ~ 模式后仍保持水平翻转");
 
                 // 5) 切换文件后自动重置水平翻转
@@ -655,6 +665,90 @@ namespace ScreenboxLite
                 // 6) 验证恢复播放前 CancelForPlay 立即清空导航状态
                 win.NavControl.CancelForPlay();
                 Check(!win.NavControl.Busy, "CancelForPlay 清空在途导航队列成功");
+
+                // 7) 高频连续截图 60 次压力验证：零 UI 阻塞、历史抽屉关闭时零可视树膨胀、超出 48 张自动卸载旧缩略图且按需可重读
+                string fileHd = Path.Combine(tmpDir, "c_720p_split.png");
+                SaveSolidSplitPng(fileHd, 640, 360, 0x2244AA, 0xAA8822);
+                win.LoadVideo(fileHd);
+                var swHd = Stopwatch.StartNew();
+                while (swHd.ElapsedMilliseconds < 2500 && (!win.PlayerControl.HasVideo || win.PlayerControl.GrabFrame() == null))
+                {
+                    Pump(30);
+                }
+                int countBeforeBurst = win.ActiveHistoryCount;
+                byte[] sampleBgr = new byte[320 * 180 * 4];
+                for (int i = 0; i < sampleBgr.Length; i += 4)
+                {
+                    sampleBgr[i] = 0x44; sampleBgr[i + 1] = 0x88; sampleBgr[i + 2] = 0xCC; sampleBgr[i + 3] = 0xFF;
+                }
+                var swBurst = Stopwatch.StartNew();
+                const int BurstCount = 56;
+                for (int i = 0; i < BurstCount; i++)
+                {
+                    byte[] copy = new byte[sampleBgr.Length];
+                    Buffer.BlockCopy(sampleBgr, 0, copy, 0, sampleBgr.Length);
+                    win.CreateAndSaveHistoryItemFromBgr32(copy, 320, 180, 320 * 4, shotOutDir);
+                }
+                long burstUiMs = swBurst.ElapsedMilliseconds;
+                Check(burstUiMs < 2000, "连续保存 56 张截图 UI 线程总耗时极低 (" + burstUiMs + "ms < 2000ms)");
+                Check(win.ActiveHistoryCount == countBeforeBurst + BurstCount, "连续保存 56 张后有效计数准确");
+                Check(!win.IsHistoryPopupOpen && win.MaterializedCardCountForTest == 0,
+                    "未展开历史抽屉时后台物化卡片数为 0（彻底消除连截布局变慢）");
+                Check(win.HistoryItemsForTest.Count > MainWindow.MaxInMemoryHistoryPreviews &&
+                      win.HistoryItemsForTest[MainWindow.MaxInMemoryHistoryPreviews + 2].Preview == null,
+                    "超过 " + MainWindow.MaxInMemoryHistoryPreviews + " 张后旧条目自动卸载常驻缩略图（防止内存无限增长）");
+
+                // 展开抽屉仅首屏分页物化 36 张，收起后立即归零释放可视树
+                win.ToggleHistoryPopup();
+                Pump(40);
+                Check(win.IsHistoryPopupOpen && win.MaterializedCardCountForTest == MainWindow.HistoryPageSize,
+                    "展开历史抽屉仅按页物化首屏 " + MainWindow.HistoryPageSize + " 张卡片 (actual=" + win.MaterializedCardCountForTest + ")");
+                win.CloseHistoryPopup();
+                Pump(30);
+                Check(!win.IsHistoryPopupOpen && win.MaterializedCardCountForTest == 0,
+                    "收起历史抽屉后立即释放全部卡片可视树与纹理引用");
+
+                // 8) 真实 libmpv + 异步抓帧双缓冲 + WriteableBitmap 连续 20 次极速进退 ~ 截图（含帧未就绪时秒按第二次 ~ 的 _saveWhenReady 链路）与内存水位验证
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                GC.Collect();
+                long memBeforeLiveLoop = GC.GetTotalMemory(false);
+                int liveBefore = win.ActiveHistoryCount;
+                const int LiveLoops = 20;
+                for (int k = 0; k < LiveLoops; k++)
+                {
+                    Pump(50); // 跨过 45ms ~ 键物理去抖窗口
+                    SendImeKey(mainHwnd, 0x29); // 按 ~ 进入截图模式（0ms 非阻塞）
+                    if (k % 4 == 0)
+                    {
+                        // 覆盖用户极速双击 ~（在后台首帧尚未送达前立即按下第二次 ~ 预约保存）
+                        Pump(50);
+                        SendImeKey(mainHwnd, 0x29);
+                    }
+                    else
+                    {
+                        var swWait = Stopwatch.StartNew();
+                        while (swWait.ElapsedMilliseconds < 1000 && win.FrozenFrameForTest == null) Pump(10);
+                        if (k % 3 == 0) SendImeKey(mainHwnd, 0x0F); // 掺入 Tab 原位翻转测试
+                        Pump(50);
+                        SendImeKey(mainHwnd, 0x29); // 再次按 ~ 保存并退出
+                    }
+                    var swExit = Stopwatch.StartNew();
+                    while (swExit.ElapsedMilliseconds < 1500 && win.IsShotActive) Pump(10);
+                }
+                Check(!win.IsShotActive && win.ActiveHistoryCount == liveBefore + LiveLoops,
+                    "真实 libmpv 连续 20 次极速 ~ 截图全部无阻塞落队 (" + (win.ActiveHistoryCount - liveBefore) + "/" + LiveLoops + ")");
+
+                // 等待后台串行写盘队列完成落盘再测内存水位并清理临时目录
+                for (int i = 0; i < Math.Min(BurstCount + LiveLoops, win.HistoryItemsForTest.Count); i++)
+                {
+                    win.HistoryItemsForTest[i].Sync.WaitCompleted(5000);
+                }
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                GC.Collect();
+                long memDeltaMb = Math.Max(0, GC.GetTotalMemory(false) - memBeforeLiveLoop) / (1024 * 1024);
+                Check(memDeltaMb < 25, "连续 20 次真实抓帧截图后托管内存净增受控 (" + memDeltaMb + "MB < 25MB)");
             }
             finally
             {

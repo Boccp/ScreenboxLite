@@ -237,7 +237,7 @@ namespace ScreenboxSetup
                     Path.Combine(desktopDir, "Screenbox (截图增强版).lnk"),
                     targetExe,
                     installDir,
-                    "Screenbox 视频播放器 (画框外UI + ~键原生截图 + 时间轴缩略图版)");
+                    "Screenbox 视频播放与逐帧截图工具");
             }
 
             // 2. Start Menu shortcut
@@ -250,7 +250,7 @@ namespace ScreenboxSetup
                     Path.Combine(folderDir, "Screenbox (截图增强版).lnk"),
                     targetExe,
                     installDir,
-                    "Screenbox 视频播放器 (画框外UI + ~键原生截图 + 时间轴缩略图版)");
+                    "Screenbox 视频播放与逐帧截图工具");
                 CreateShortcut(
                     Path.Combine(folderDir, "卸载 Screenbox.lnk"),
                     uninstallExe,
@@ -544,10 +544,10 @@ namespace ScreenboxSetup
             _isUpdateMode = !string.IsNullOrEmpty(existingDir);
 
             Title = _isUpdateMode
-                ? "Screenbox (截图增强版) 覆盖更新 / 安装向导"
-                : "Screenbox (截图增强版) 安装向导";
-            Width = 570;
-            Height = 495;
+                ? "更新 Screenbox"
+                : "安装 Screenbox";
+            Width = 560;
+            Height = 468;
             ResizeMode = ResizeMode.NoResize;
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
             Background = new SolidColorBrush(Color.FromRgb(22, 24, 28));
@@ -584,18 +584,11 @@ namespace ScreenboxSetup
             headerPanel.Children.Add(new TextBlock
             {
                 Text = _isUpdateMode
-                    ? "覆盖更新 Screenbox (截图增强版) v" + Program.AppVersion
-                    : "安装 Screenbox (截图增强版) v" + Program.AppVersion,
-                FontSize = 20,
-                FontWeight = FontWeights.Bold,
+                    ? "更新 Screenbox v" + Program.AppVersion
+                    : "安装 Screenbox v" + Program.AppVersion,
+                FontSize = 19,
+                FontWeight = FontWeights.SemiBold,
                 Foreground = new SolidColorBrush(Color.FromRgb(0, 229, 255))
-            });
-            headerPanel.Children.Add(new TextBlock
-            {
-                Text = "画框外独立控制栏 · ~键双模像素级放大框选 · 1键恢复上次框 · 滚轮0延迟单帧 · 音量锁0",
-                FontSize = 12,
-                Foreground = new SolidColorBrush(Color.FromRgb(175, 182, 192)),
-                Margin = new Thickness(0, 5, 0, 0)
             });
             Grid.SetRow(headerPanel, 0);
             root.Children.Add(headerPanel);
@@ -605,7 +598,7 @@ namespace ScreenboxSetup
 
             bodyStack.Children.Add(new TextBlock
             {
-                Text = _isUpdateMode ? "已自动识别现有安装位置（可直接覆盖更新或更改路径）：" : "安装位置（可自由选择路径）：",
+                Text = "安装目录",
                 FontSize = 13,
                 Foreground = new SolidColorBrush(Color.FromRgb(210, 215, 222)),
                 Margin = new Thickness(0, 0, 0, 6)
@@ -668,8 +661,8 @@ namespace ScreenboxSetup
             _detectedNoticeText = new TextBlock
             {
                 Text = _isUpdateMode
-                    ? "✔ 检测到已安装版本" + (!string.IsNullOrEmpty(existingVer) ? (" (v" + existingVer + ")") : "") + "，将保留您的截图目录与配置并直接覆盖升级至 v" + Program.AppVersion
-                    : "提示：若目标目录已存在旧版本，安装程序会自动关闭运行中的旧进程并平滑覆盖更新。",
+                    ? "已检测到安装版本" + (!string.IsNullOrEmpty(existingVer) ? (" v" + existingVer) : "") + "，将保留配置直接更新。"
+                    : "若目标目录已有旧版，将自动关闭旧进程并覆盖更新。",
                 FontSize = 11.5,
                 Foreground = _isUpdateMode
                     ? new SolidColorBrush(Color.FromRgb(80, 235, 165))
@@ -689,12 +682,12 @@ namespace ScreenboxSetup
             };
             var optStack = new StackPanel();
 
-            _chkDesktopShortcut = CreateOptionCheckBox("创建/更新桌面快捷方式（Screenbox 截图增强版）", true);
-            _chkStartMenuShortcut = CreateOptionCheckBox("添加到「开始」菜单程序列表与系统应用卸载列表", true);
-            _chkContextMenu = CreateOptionCheckBox("添加视频文件右键菜单「用 Screenbox 打开并截图」", true);
-            _chkFileAssoc = CreateOptionCheckBox("注册到系统视频「打开方式」列表 (.mp4 / .mkv / .avi / .mov 等)", true);
-            _chkDefaultPlayer = CreateOptionCheckBox("设为常见视频格式关联打开程序", true);
-            _chkLaunchNow = CreateOptionCheckBox("安装/更新完成后立即启动 Screenbox", true);
+            _chkDesktopShortcut = CreateOptionCheckBox("创建桌面快捷方式", true);
+            _chkStartMenuShortcut = CreateOptionCheckBox("添加到开始菜单与系统卸载列表", true);
+            _chkContextMenu = CreateOptionCheckBox("添加视频右键菜单「用 Screenbox 打开并截图」", true);
+            _chkFileAssoc = CreateOptionCheckBox("注册到系统视频「打开方式」列表", true);
+            _chkDefaultPlayer = CreateOptionCheckBox("关联常见视频格式 (.mp4 / .mkv / .webm / .mov 等)", true);
+            _chkLaunchNow = CreateOptionCheckBox("完成后启动 Screenbox", true);
 
             optStack.Children.Add(_chkDesktopShortcut);
             optStack.Children.Add(_chkStartMenuShortcut);
@@ -707,9 +700,7 @@ namespace ScreenboxSetup
 
             _statusText = new TextBlock
             {
-                Text = _isUpdateMode
-                    ? "已就绪：点击下方按钮即可原位覆盖更新（无需先卸载旧版）。"
-                    : "准备就绪，点击「立即一键安装」即可完成部署。",
+                Text = "",
                 FontSize = 12.5,
                 Foreground = new SolidColorBrush(Color.FromRgb(150, 160, 175)),
                 Margin = new Thickness(2, 10, 0, 0)
@@ -756,8 +747,8 @@ namespace ScreenboxSetup
 
             _installBtn = new Button
             {
-                Content = _isUpdateMode ? "🔄 立即覆盖更新" : "🚀 立即一键安装",
-                Width = 162,
+                Content = _isUpdateMode ? "更新" : "安装",
+                Width = 136,
                 Height = 38,
                 FontWeight = FontWeights.Bold,
                 FontSize = 14,
@@ -788,14 +779,14 @@ namespace ScreenboxSetup
             bool hasExistingFile = !string.IsNullOrEmpty(path) && File.Exists(Path.Combine(path, "ScreenboxLite.exe"));
             if (hasExistingFile)
             {
-                _installBtn.Content = "🔄 立即覆盖更新";
-                _detectedNoticeText.Text = "✔ 该路径下已存在 ScreenboxLite.exe，点击按钮将直接覆盖更新并保留用户配置。";
+                _installBtn.Content = "更新";
+                _detectedNoticeText.Text = "该路径已存在旧版本，将保留配置直接更新。";
                 _detectedNoticeText.Foreground = new SolidColorBrush(Color.FromRgb(80, 235, 165));
             }
             else if (!_isUpdateMode)
             {
-                _installBtn.Content = "🚀 立即一键安装";
-                _detectedNoticeText.Text = "提示：将在所选路径下全新安装 Screenbox (截图增强版)。";
+                _installBtn.Content = "安装";
+                _detectedNoticeText.Text = "将在所选目录安装 Screenbox。";
                 _detectedNoticeText.Foreground = new SolidColorBrush(Color.FromRgb(140, 150, 165));
             }
         }
@@ -840,7 +831,7 @@ namespace ScreenboxSetup
                     _chkFileAssoc.IsChecked == true,
                     _chkDefaultPlayer.IsChecked == true);
 
-                _statusText.Text = "✔ 安装成功！已部署至: " + installedExe;
+                _statusText.Text = "已安装至 " + installedExe;
 
                 if (_chkLaunchNow.IsChecked == true && File.Exists(installedExe))
                 {
@@ -854,8 +845,8 @@ namespace ScreenboxSetup
                 else
                 {
                     MessageBox.Show(
-                        "Screenbox (截图增强版) 已安装完成！\n\n安装位置：\n" + installedExe,
-                        "安装成功",
+                        "安装完成。\n\n安装位置：\n" + installedExe,
+                        "安装完成",
                         MessageBoxButton.OK,
                         MessageBoxImage.Information);
                 }

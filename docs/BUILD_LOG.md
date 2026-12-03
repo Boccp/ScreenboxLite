@@ -4,6 +4,25 @@
 
 ---
 
+## v2.0.8 构建记录（2026-11-19）
+
+### 1. 根治高频截图「越用越卡」与最终「无响应（假死锁死）」问题
+- **问题根因定位（五重叠加瓶颈与跨线程死锁）**：
+  1. **历史队列全帧位图引用链永久泄漏**：`ScreenshotWriter.Crop` 使用 `CroppedBitmap`，而 `MakePreviewThumb` 返回 `FormatConvertedBitmap(TransformedBitmap(CroppedBitmap(fullFrame)))`（若裁剪框 `≤ 640px` 则直接返回 `CroppedBitmap`）。在 WPF 中上述包装器均通过 `.Source` 强引用整张原始全分辨率帧（1080p 单张 `8.3 MB`、4K 单张 `33.2 MB`），导致每保存一张截图都在 `_historyItems` 与 `_historyWrapPanel` 中永久钉死一整张未压缩视频原画与 WIC 管线，无法被 GC 回收；同时未打开抽屉时每次保存仍实时实例化完整卡片可视树并向非虚拟化 `WrapPanel` 头部插入，随张数增长呈线性退化。
+  2. **`~` 模式滚帧期间非托管纹理与 LOH 大数组风暴**：每次滚轮换帧均新建非托管 WIC `BitmapSource`（`.NET 4` GC 仅感知约 80 字节托管壳，无法及时回收数 GB 非托管位图与 GPU 纹理），开启 `Tab` 镜像时还在大对象堆（LOH）重复分配整帧 `int[]`。
+  3. **UI 线程同步调用 `libmpv` 与跨线程窗口消息形成经典死锁（「无响应」直接诱因）**：主窗口 UI 线程持有 `--wid` 宿主 `HWND`，而 `EnterScreenshotMode`、`CaptureFullFrameNow`、`SetHorizontalMirror`、`FrameNavigator` 曾直接同步调用 `mpv_command_ret("screenshot-raw")`、`mpv_command`、`mpv_get_property`、`mpv_set_property`，外加 `FocusMain` 跨线程 `AttachThreadInput` 与 200ms 轮询子窗口；当 `mpv` 的 `vo_gpu_next` / `w32_common` 线程等待父窗口线程处理 Win32/DXGI 消息、而 UI 线程正在等待 `mpv` 内部锁时，触发永久跨线程互等死锁。
+  4. **最高优先级 `DispatcherPriority.Send` 事件洪泛与高频对象分配**：`MpvPlayer.Post` 原以最高优先级 `Send(10)` 投递每秒数十次 `time-pos` 等事件，压制 `Input(5)` 与 `Render(7)`；截图准星每次鼠标微移调用 WIC `CopyPixels(1×1)` 并新建未冻结 `SolidColorBrush`，且窗外轮询定时器常驻空转。
+  5. **后台双实例软解与无上限并发 PNG 编码**：`MpvThumbnailer` 在每次切视频时立即启动 8 线程软解 64 个锚点（即使用户从未悬停时间轴），`ScreenshotWriter` 使用无上限 `ThreadPool` 并发编码多张大图，加剧 CPU 与内存峰值争用。
+- **核心架构修复**：
+  1. **UI 线程 100% 异步无锁化**（`MpvNative.cs`、`MpvPlayer.cs`、`FrameNavigator.cs`、`MainWindow.Input.cs`）：新增 `mpv_set_property_async` 绑定与后台事件线程实时维护的无锁 `LiveTimePos` / `LivePaused`；`SetPause`、`SetSpeed`、`SetHorizontalMirror`、`FrameNavigator` 全链路零同步 `libmpv` 调用；移除 `AttachThreadInput` 与高频子窗口轮询；`time-pos` 改为单槽原子合并 + `Normal/Background` 优先级投递。
+  2. **独立单飞抓帧线程 + 双缓冲 `RawFrameBuffer` + 单一 `WriteableBitmap` 原地刷新**（`MpvPlayer.cs`、`MainWindow.Screenshot.cs`）：抓帧移入独立后台线程 `mpv-shot-grab`，进出 `~` 模式 UI 线程 `0 ms` 瞬时响应且首帧就绪前保持原生暂停画面零黑闪；滚轮换帧与 `Tab` 原位水平翻转直接复用双缓冲字节数组并 `WritePixels` 原地更新同一块 GPU 纹理，准星取色改为 `O(1)` 数组直读 + 单一画刷复用，窗外鼠标定时器仅在 `~` 模式激活且光标移动时触发。
+  3. **完全解耦像素提取 + 串行后台写盘 + 历史抽屉惰性分页与内存封顶**（`ScreenshotWriter.cs`、`MainWindow.History.cs`）：裁剪图与 `384px` 缩略图一律提取为独立紧凑字节数组（彻底斩断对全尺寸原画帧的引用），由单线程后台队列顺序编码 PNG 并即时置空缓冲；历史抽屉未打开时 `0` 个控件创建，常驻内存缩略图封顶为最近 `48` 张（`≤ 15 MB`，旧条目滚动时按需从磁盘秒级重读），展开抽屉按页渲染 `36` 张并在收起时立即释放全部卡片可视树。
+  4. **时间轴缩略图按需惰性唤醒**（`MpvThumbnailer.cs`）：切换视频不再预跑软解，仅在鼠标真正悬停时间轴触发 `Request()` 时才唤醒第二 `mpv` 实例（`192px` 宽、2 线程软解、缓存上限 `120`）。
+- **自动化压力自检**（`SelfTest.cs`）：新增连续 `56` 张突发入队 + 真实 `libmpv` 连续 `20` 次极速进退 `~` 截图（含首帧未达时极速双击 `~` 预约保存与 `Tab` 翻转）压力测试，验证 UI 零阻塞、关闭态 `0` 物化卡片、超限自动卸载缩略图及托管内存净增 `< 25 MB`，全套自检一次通过（`exit 0`）。
+- **界面、安装程序与开源文档文案精简**（`MainWindow*.cs`、`CropSelection.cs`、`ScreenboxSetup.cs`、`AssemblyInfo.cs`、`README.md`、`tools/RepoSync.ps1`）：去除空态主页、安装器、Tooltip、浮层提示及 `README.md` 中的口号式副标题、自夸形容词、装饰 Emoji 与状态自明场景下的冗余提示；改进 `RepoSync.ps1` Release 增量变更日志生成。
+
+---
+
 ## v2.0.7 构建记录（2026-11-18）
 
 ### 1. 全局 `Tab` 水平镜像持久化与高频滚帧/截图后恢复播放卡顿乱序修复

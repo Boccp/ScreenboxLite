@@ -18,9 +18,9 @@ namespace ScreenboxLite.Mpv
     /// </summary>
     internal sealed class MpvThumbnailer : IDisposable
     {
-        public const int ThumbWidth = 256;
-        private const int AnchorCount = 64;
-        private const int CacheLimit = 600;
+        public const int ThumbWidth = 192;
+        private const int AnchorCount = 20;
+        private const int CacheLimit = 120;
         private const double ExactBucketSeconds = 0.08;
 
         private IntPtr _h, _rctx;
@@ -68,13 +68,15 @@ namespace ScreenboxLite.Mpv
                 _exactTimeline.Clear();
                 _anchorThumbs.Clear();
             }
-            EnsureWorker();
-            _wake.Set();
+            // 按需惰性启动：仅当用户真正把鼠标移到时间轴触发 Request() 时才启动第二 mpv 实例解码，
+            // 避免高频切片与连续截图期间后台 64 次软解抢占 CPU / 磁盘 IO 与非托管位图内存。
+            if (_worker != null) _wake.Set();
         }
 
         public void Request(double seconds)
         {
             lock (_gate) _request = seconds;
+            EnsureWorker();
             _wake.Set();
         }
 
@@ -144,24 +146,37 @@ namespace ScreenboxLite.Mpv
                 if (!InitMpv()) return;
                 while (!_disposed)
                 {
-                    _wake.WaitOne(_anchors.Count > 0 ? 0 : 200);
+                    _wake.WaitOne(_anchors.Count > 0 ? 0 : 250);
                     if (_disposed) break;
 
-                    string open;
+                    string open = null;
                     double req;
                     int gen;
+                    bool cancelOldAnchors = false;
                     lock (_gate)
                     {
-                        open = _pendingOpen;
-                        _pendingOpen = null;
                         req = _request;
-                        _request = -1;
+                        if (_pendingOpen != null)
+                        {
+                            cancelOldAnchors = true;
+                            if (req >= 0)
+                            {
+                                open = _pendingOpen;
+                                _pendingOpen = null;
+                            }
+                        }
+                        if (open == null) _request = -1;
                         gen = _gen;
+                    }
+                    if (cancelOldAnchors && open == null)
+                    {
+                        _anchors.Clear();
+                        _duration = 0;
+                        continue;
                     }
                     if (open != null)
                     {
                         OpenFile(open, gen);
-                        lock (_gate) { if (_request < 0 && req >= 0) _request = req; }
                         continue;
                     }
                     if (_duration <= 0 || _thumbH <= 0) continue;
@@ -191,9 +206,9 @@ namespace ScreenboxLite.Mpv
                 { "vo", "libmpv" }, { "aid", "no" }, { "sid", "no" }, { "pause", "yes" },
                 { "idle", "yes" }, { "keep-open", "yes" },
                 { "hr-seek", "yes" }, { "hr-seek-framedrop", "yes" },
-                { "hwdec", "no" }, { "vd-lavc-threads", "8" },
+                { "hwdec", "no" }, { "vd-lavc-threads", "2" },
                 { "vd-lavc-skiploopfilter", "all" }, { "vd-lavc-fast", "yes" },
-                { "cache", "yes" }, { "demuxer-max-bytes", "64MiB" }, { "demuxer-max-back-bytes", "64MiB" },
+                { "cache", "yes" }, { "demuxer-max-bytes", "32MiB" }, { "demuxer-max-back-bytes", "32MiB" },
                 { "sws-fast", "yes" }
             };
             for (int i = 0; i < opts.GetLength(0); i++)

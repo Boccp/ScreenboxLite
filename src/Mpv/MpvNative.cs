@@ -154,6 +154,12 @@ namespace ScreenboxLite.Mpv
         public static extern int mpv_set_property(IntPtr ctx, byte[] name, MpvFormat format, ref int data);
 
         [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int mpv_set_property_async(IntPtr ctx, ulong replyUserdata, byte[] name, MpvFormat format, ref double data);
+
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int mpv_set_property_async(IntPtr ctx, ulong replyUserdata, byte[] name, MpvFormat format, ref int data);
+
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
         public static extern int mpv_get_property(IntPtr ctx, byte[] name, MpvFormat format, out double data);
 
         [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]

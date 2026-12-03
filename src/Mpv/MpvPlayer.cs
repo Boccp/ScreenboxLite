@@ -13,10 +13,81 @@ using ScreenboxLite.Core;
 namespace ScreenboxLite.Mpv
 {
     /// <summary>
+    /// 可复用的原始 Bgr32 视频帧像素缓冲区（双缓冲复用，消除逐帧滚轮时的 LOH 大数组与非托管 WIC 纹理泄漏）。
+    /// </summary>
+    internal sealed class RawFrameBuffer
+    {
+        public byte[] Pixels;
+        public int Width;
+        public int Height;
+        public int Stride;
+        public bool IsMirrored;
+
+        public bool IsValid
+        {
+            get { return Pixels != null && Width > 0 && Height > 0 && Stride >= Width * 4 && Pixels.Length >= Stride * Height; }
+        }
+
+        public void EnsureCapacity(int neededBytes)
+        {
+            if (Pixels == null || Pixels.Length < neededBytes)
+            {
+                Pixels = new byte[neededBytes];
+            }
+        }
+
+        public void Clear()
+        {
+            Pixels = null;
+            Width = 0;
+            Height = 0;
+            Stride = 0;
+            IsMirrored = false;
+        }
+
+        /// <summary>原位水平翻转每一行 Bgr32 像素（零内存分配）。</summary>
+        public void FlipHorizontalInPlace()
+        {
+            if (!IsValid) return;
+            byte[] buf = Pixels;
+            int w = Width;
+            int h = Height;
+            int stride = Stride;
+            for (int y = 0; y < h; y++)
+            {
+                int l = y * stride;
+                int r = l + (w - 1) * 4;
+                while (l < r)
+                {
+                    byte b0 = buf[l];
+                    byte b1 = buf[l + 1];
+                    byte b2 = buf[l + 2];
+                    byte b3 = buf[l + 3];
+
+                    buf[l] = buf[r];
+                    buf[l + 1] = buf[r + 1];
+                    buf[l + 2] = buf[r + 2];
+                    buf[l + 3] = buf[r + 3];
+
+                    buf[r] = b0;
+                    buf[r + 1] = b1;
+                    buf[r + 2] = b2;
+                    buf[r + 3] = b3;
+
+                    l += 4;
+                    r -= 4;
+                }
+            }
+            IsMirrored = !IsMirrored;
+        }
+    }
+
+    /// <summary>
     /// libmpv 播放器封装。
     /// - 视频直接渲染到宿主 HWND（d3d11 + 硬解，零拷贝），由 mpv 负责呈现节奏；
-    /// - 事件在后台线程读取，统一投递到 UI 线程，对外只暴露 UI 线程上的状态与事件；
-    /// - 所有 seek/step 命令异步发送，不阻塞 UI。
+    /// - UI 线程（--wid 宿主窗口所属线程）严格只调用异步无锁接口（mpv_command_async / mpv_set_property_async / 原子缓存读取），
+    ///   彻底杜绝 UI 线程与 vo_gpu_next / w32_common 窗口线程互等造成的“无响应”死锁；
+    /// - 原始帧抓取（screenshot-raw）通过串行门控在后台线程写入可复用字节缓冲区，避免并发抓帧与非托管位图堆积。
     /// </summary>
     internal sealed class MpvPlayer : IDisposable
     {
@@ -25,6 +96,12 @@ namespace ScreenboxLite.Mpv
         private Thread _eventThread;
         private volatile bool _disposed;
         private long _nextCmdId;
+        private readonly object _grabGate = new object();
+
+        // 后台事件线程实时同步的无锁状态（供 UI 线程零阻塞读取，绝不在 UI 线程调用同步 mpv_get_property）
+        private long _liveTimePosBits;
+        private volatile bool _livePaused = true;
+        private int _timePostQueued;
 
         // ---- UI 线程可读的状态 ----
         public double TimePos { get; private set; }
@@ -37,6 +114,18 @@ namespace ScreenboxLite.Mpv
         public string CurrentPath { get; private set; }
         public ulong LastAckedCmdId { get; private set; }
         public bool HasVideo { get { return VideoWidth > 0 && VideoHeight > 0; } }
+
+        /// <summary>后台事件线程实时维护的精确播放位置（无锁读取，不触发同步 libmpv 调用）。</summary>
+        public double LiveTimePos
+        {
+            get { return BitConverter.Int64BitsToDouble(Interlocked.Read(ref _liveTimePosBits)); }
+        }
+
+        /// <summary>后台事件线程实时维护的暂停状态（无锁读取，不触发同步 libmpv 调用）。</summary>
+        public bool LivePaused
+        {
+            get { return _livePaused; }
+        }
 
         /// <summary>帧时长（秒），fps 未知时按 30fps 估计。</summary>
         public double FrameDuration { get { return Fps > 1 ? 1.0 / Fps : 1.0 / 30.0; } }
@@ -143,13 +232,16 @@ namespace ScreenboxLite.Mpv
             MpvNative.mpv_observe_property(_h, id, MpvNative.Utf8(name), fmt);
         }
 
-        // ================= 命令 =================
+        // ================= 命令（UI 线程全异步无锁） =================
 
         private double _userSpeed = 1.0;
         private bool _turboActive;
         private volatile bool _dirtyForResume;
-        private bool _horizontalMirror;
+        private volatile bool _horizontalMirror;
         private static string _hflipShaderPath;
+        private static volatile bool _grabMirrorProbed;
+        private static volatile bool _grabIncludesMirrorShader;
+        private RawFrameBuffer _probeScratch;
 
         public bool IsHorizontalMirrored { get { return _horizontalMirror; } }
 
@@ -157,6 +249,7 @@ namespace ScreenboxLite.Mpv
         {
             CurrentPath = path;
             TimePos = 0;
+            Interlocked.Exchange(ref _liveTimePosBits, BitConverter.DoubleToInt64Bits(0.0));
             Duration = 0;
             EofReached = false;
             _dirtyForResume = false;
@@ -172,25 +265,27 @@ namespace ScreenboxLite.Mpv
                 _dirtyForResume = false;
                 if (!EofReached && Duration > 0)
                 {
-                    double pts = GetDouble("time-pos", TimePos);
+                    double pts = LiveTimePos;
+                    if (pts <= 0) pts = TimePos;
                     if (pts > 0)
                         SeekAbsolute(Math.Max(0, pts - FrameDuration * 0.25), true);
                 }
             }
-            SetFlag("pause", pause);
-            Paused = pause; // 立即反映到 UI，mpv 回报后再校正
+            _livePaused = pause;
+            Paused = pause; // 立即反映到 UI，mpv 异步回报后再校正
+            SetFlagAsync("pause", pause);
         }
 
         public void SetSpeed(double speed)
         {
             _userSpeed = speed;
-            if (!_turboActive) SetDouble("speed", speed);
+            if (!_turboActive) SetDoubleAsync("speed", speed);
         }
 
-        public void SetVolume(double volume01) { SetDouble("volume", Math.Round(volume01 * 100.0, 1)); }
-        public void SetMute(bool mute) { SetFlag("mute", mute); }
+        public void SetVolume(double volume01) { SetDoubleAsync("volume", Math.Round(volume01 * 100.0, 1)); }
+        public void SetMute(bool mute) { SetFlagAsync("mute", mute); }
 
-        /// <summary>GPU 着色器级无损水平镜像翻转（保留 d3d11va 零拷贝硬解，暂停或播放态均可 0 延迟即时切换）。</summary>
+        /// <summary>GPU 着色器级无损水平镜像翻转（异步投递，绝不在 UI 线程阻塞等待 VO 编译着色器）。</summary>
         public void SetHorizontalMirror(bool mirror)
         {
             if (_h == IntPtr.Zero || _horizontalMirror == mirror) return;
@@ -198,11 +293,11 @@ namespace ScreenboxLite.Mpv
             if (mirror)
             {
                 string shader = EnsureHflipShaderFile();
-                CommandSync("change-list", "glsl-shaders", "set", shader);
+                CommandAsync("change-list", "glsl-shaders", "set", shader);
             }
             else
             {
-                CommandSync("change-list", "glsl-shaders", "clr", "");
+                CommandAsync("change-list", "glsl-shaders", "clr", "");
             }
         }
 
@@ -224,21 +319,6 @@ namespace ScreenboxLite.Mpv
                 File.WriteAllText(path, glsl, new UTF8Encoding(false));
             _hflipShaderPath = path;
             return path;
-        }
-
-        private void CommandSync(params string[] args)
-        {
-            if (_h == IntPtr.Zero) return;
-            IntPtr[] a = MpvNative.AllocArgs(args);
-            try
-            {
-                int err = MpvNative.mpv_command(_h, a);
-                if (err < 0) Log.Warn("mpv 同步命令失败 " + string.Join(" ", args) + ": " + MpvNative.ErrorString(err));
-            }
-            finally
-            {
-                MpvNative.FreeArgs(a);
-            }
         }
 
         /// <summary>精确定位（exact=false 时只到关键帧，用于拖动预览）。</summary>
@@ -267,7 +347,7 @@ namespace ScreenboxLite.Mpv
                     {
                         _turboActive = true;
                         _dirtyForResume = true;
-                        SetDouble("speed", 12.0);
+                        SetDoubleAsync("speed", 12.0);
                     }
                     return CommandAsync("frame-step", n, "mute");
                 default:
@@ -281,7 +361,7 @@ namespace ScreenboxLite.Mpv
             if (_turboActive)
             {
                 _turboActive = false;
-                SetDouble("speed", _userSpeed);
+                SetDoubleAsync("speed", _userSpeed);
             }
         }
 
@@ -292,11 +372,47 @@ namespace ScreenboxLite.Mpv
         }
 
         /// <summary>
-        /// 截取当前帧的原始像素（视频原始分辨率，无字幕/OSD）。线程安全，可在后台线程调用。
+        /// 在后台线程中串行抓取当前视频原始帧到可复用缓冲区（零 WIC 对象泄漏、零 LOH 重复分配），
+        /// 并自动将缓冲区的镜像方向对齐至 wantMirrored。请勿在 UI 线程高频调用。
         /// </summary>
-        public BitmapSource GrabFrame()
+        public bool GrabFrameInto(RawFrameBuffer dst, bool wantMirrored)
         {
-            if (_h == IntPtr.Zero) return null;
+            if (_disposed || _h == IntPtr.Zero || dst == null) return false;
+            lock (_grabGate)
+            {
+                if (_disposed || _h == IntPtr.Zero) return false;
+                bool activeShader = _horizontalMirror;
+                if (!GrabRawOnce(dst)) return false;
+
+                if (activeShader && !_grabMirrorProbed && !IsCenterRowSymmetric(dst))
+                {
+                    if (_probeScratch == null) _probeScratch = new RawFrameBuffer();
+                    string shader = EnsureHflipShaderFile();
+                    CommandSyncOnWorker("change-list", "glsl-shaders", "clr", "");
+                    bool okNoShader = GrabRawOnce(_probeScratch);
+                    if (_horizontalMirror)
+                        CommandSyncOnWorker("change-list", "glsl-shaders", "set", shader);
+                    if (okNoShader && !IsCenterRowSymmetric(_probeScratch))
+                    {
+                        _grabIncludesMirrorShader = !AreCenterRowsIdentical(dst, _probeScratch);
+                        _grabMirrorProbed = true;
+                    }
+                    _probeScratch.Clear();
+                }
+
+                bool rawAlreadyMirrored = activeShader && _grabIncludesMirrorShader;
+                dst.IsMirrored = rawAlreadyMirrored;
+                if (dst.IsMirrored != wantMirrored)
+                {
+                    dst.FlipHorizontalInPlace();
+                }
+                return true;
+            }
+        }
+
+        private bool GrabRawOnce(RawFrameBuffer dst)
+        {
+            if (_disposed || _h == IntPtr.Zero) return false;
             IntPtr[] args = MpvNative.AllocArgs(new[] { "screenshot-raw", "video", "bgr0" });
             try
             {
@@ -305,11 +421,11 @@ namespace ScreenboxLite.Mpv
                 if (err < 0)
                 {
                     Log.Warn("screenshot-raw 失败: " + MpvNative.ErrorString(err));
-                    return null;
+                    return false;
                 }
                 try
                 {
-                    return NodeToBitmap(result);
+                    return CopyNodeToBuffer(result, dst);
                 }
                 finally
                 {
@@ -322,11 +438,11 @@ namespace ScreenboxLite.Mpv
             }
         }
 
-        private static BitmapSource NodeToBitmap(MpvNode node)
+        private static bool CopyNodeToBuffer(MpvNode node, RawFrameBuffer dst)
         {
-            if (node.Format != MpvFormat.NodeMap || node.U == IntPtr.Zero) return null;
+            if (node.Format != MpvFormat.NodeMap || node.U == IntPtr.Zero) return false;
             var list = (MpvNodeList)Marshal.PtrToStructure(node.U, typeof(MpvNodeList));
-            long w = 0, h = 0, stride = 0;
+            long w = 0, h = 0, srcStride = 0;
             IntPtr data = IntPtr.Zero;
             long size = 0;
             int nodeSize = Marshal.SizeOf(typeof(MpvNode));
@@ -339,7 +455,7 @@ namespace ScreenboxLite.Mpv
                 {
                     case "w": w = val.U.ToInt64(); break;
                     case "h": h = val.U.ToInt64(); break;
-                    case "stride": stride = val.U.ToInt64(); break;
+                    case "stride": srcStride = val.U.ToInt64(); break;
                     case "data":
                         if (val.Format == MpvFormat.ByteArray && val.U != IntPtr.Zero)
                         {
@@ -350,15 +466,92 @@ namespace ScreenboxLite.Mpv
                         break;
                 }
             }
-            if (w <= 0 || h <= 0 || stride <= 0 || data == IntPtr.Zero || size < stride * h) return null;
-            var bmp = BitmapSource.Create((int)w, (int)h, 96, 96, PixelFormats.Bgr32, null, data, (int)(stride * h), (int)stride);
+            if (w <= 0 || h <= 0 || w > 16384 || h > 16384 || srcStride < w * 4 || data == IntPtr.Zero || size < srcStride * h)
+                return false;
+
+            int iw = (int)w;
+            int ih = (int)h;
+            int dstStride = iw * 4;
+            int totalBytes = dstStride * ih;
+            dst.EnsureCapacity(totalBytes);
+            if (srcStride == dstStride)
+            {
+                Marshal.Copy(data, dst.Pixels, 0, totalBytes);
+            }
+            else
+            {
+                long basePtr = data.ToInt64();
+                for (int y = 0; y < ih; y++)
+                {
+                    Marshal.Copy(new IntPtr(basePtr + y * srcStride), dst.Pixels, y * dstStride, dstStride);
+                }
+            }
+            dst.Width = iw;
+            dst.Height = ih;
+            dst.Stride = dstStride;
+            return true;
+        }
+
+        private static bool IsCenterRowSymmetric(RawFrameBuffer b)
+        {
+            if (b == null || !b.IsValid || b.Width < 4) return true;
+            int rowOff = (b.Height / 2) * b.Stride;
+            int l = rowOff;
+            int r = rowOff + (b.Width - 1) * 4;
+            byte[] px = b.Pixels;
+            while (l < r)
+            {
+                if (px[l] != px[r] || px[l + 1] != px[r + 1] || px[l + 2] != px[r + 2])
+                    return false;
+                l += 4;
+                r -= 4;
+            }
+            return true;
+        }
+
+        private static bool AreCenterRowsIdentical(RawFrameBuffer a, RawFrameBuffer b)
+        {
+            if (a == null || b == null || !a.IsValid || !b.IsValid) return true;
+            if (a.Width != b.Width || a.Height != b.Height) return true;
+            int rowA = (a.Height / 2) * a.Stride;
+            int rowB = (b.Height / 2) * b.Stride;
+            int bytes = a.Width * 4;
+            for (int i = 0; i < bytes; i++)
+            {
+                if (a.Pixels[rowA + i] != b.Pixels[rowB + i]) return false;
+            }
+            return true;
+        }
+
+        private void CommandSyncOnWorker(params string[] args)
+        {
+            if (_disposed || _h == IntPtr.Zero) return;
+            IntPtr[] a = MpvNative.AllocArgs(args);
+            try
+            {
+                MpvNative.mpv_command(_h, a);
+            }
+            finally
+            {
+                MpvNative.FreeArgs(a);
+            }
+        }
+
+        /// <summary>
+        /// 兼容自检与基准测试的单次抓帧接口（返回独立托管数组构建的冻结位图）。
+        /// </summary>
+        public BitmapSource GrabFrame()
+        {
+            var tmp = new RawFrameBuffer();
+            if (!GrabFrameInto(tmp, _horizontalMirror)) return null;
+            var bmp = BitmapSource.Create(tmp.Width, tmp.Height, 96, 96, PixelFormats.Bgr32, null, tmp.Pixels, tmp.Stride);
             bmp.Freeze();
             return bmp;
         }
 
         public ulong CommandAsync(params string[] args)
         {
-            if (_h == IntPtr.Zero) return 0;
+            if (_disposed || _h == IntPtr.Zero) return 0;
             ulong id = (ulong)Interlocked.Increment(ref _nextCmdId);
             IntPtr[] a = MpvNative.AllocArgs(args);
             try
@@ -377,16 +570,9 @@ namespace ScreenboxLite.Mpv
             }
         }
 
-        /// <summary>同步查询 mpv 当前是否处于暂停态（用于精确判定 frame-step 全部帧呈现完毕）。</summary>
-        public bool IsPausedNow()
-        {
-            if (_h == IntPtr.Zero) return true;
-            int v;
-            return MpvNative.mpv_get_property(_h, MpvNative.Utf8("pause"), MpvFormat.Flag, out v) < 0 || v != 0;
-        }
-
         public string GetString(string name)
         {
+            if (_disposed || _h == IntPtr.Zero) return null;
             IntPtr p = MpvNative.mpv_get_property_string(_h, MpvNative.Utf8(name));
             if (p == IntPtr.Zero) return null;
             try { return MpvNative.FromUtf8(p); }
@@ -395,21 +581,37 @@ namespace ScreenboxLite.Mpv
 
         public double GetDouble(string name, double fallback)
         {
+            if (_disposed || _h == IntPtr.Zero) return fallback;
             double v;
             return MpvNative.mpv_get_property(_h, MpvNative.Utf8(name), MpvFormat.Double, out v) >= 0 ? v : fallback;
         }
 
-        private void SetFlag(string name, bool value)
+        private void SetFlagAsync(string name, bool value)
         {
-            if (_h == IntPtr.Zero) return;
+            if (_disposed || _h == IntPtr.Zero) return;
             int v = value ? 1 : 0;
-            MpvNative.mpv_set_property(_h, MpvNative.Utf8(name), MpvFormat.Flag, ref v);
+            MpvNative.mpv_set_property_async(_h, 0, MpvNative.Utf8(name), MpvFormat.Flag, ref v);
         }
 
-        private void SetDouble(string name, double value)
+        private void SetDoubleAsync(string name, double value)
         {
-            if (_h == IntPtr.Zero) return;
-            MpvNative.mpv_set_property(_h, MpvNative.Utf8(name), MpvFormat.Double, ref value);
+            if (_disposed || _h == IntPtr.Zero) return;
+            MpvNative.mpv_set_property_async(_h, 0, MpvNative.Utf8(name), MpvFormat.Double, ref value);
+        }
+
+        private void RefreshLiveStateFromWorker()
+        {
+            if (_disposed || _h == IntPtr.Zero) return;
+            int pFlag;
+            if (MpvNative.mpv_get_property(_h, MpvNative.Utf8("pause"), MpvFormat.Flag, out pFlag) >= 0)
+            {
+                _livePaused = pFlag != 0;
+            }
+            double tp;
+            if (MpvNative.mpv_get_property(_h, MpvNative.Utf8("time-pos"), MpvFormat.Double, out tp) >= 0)
+            {
+                Interlocked.Exchange(ref _liveTimePosBits, BitConverter.DoubleToInt64Bits(tp));
+            }
         }
 
         // ================= 事件循环（后台线程） =================
@@ -428,6 +630,7 @@ namespace ScreenboxLite.Mpv
                         case MpvEventId.Shutdown:
                             return;
                         case MpvEventId.None:
+                        case MpvEventId.SetPropertyReply:
                             break;
                         case MpvEventId.PropertyChange:
                             HandleProperty(ev);
@@ -437,15 +640,18 @@ namespace ScreenboxLite.Mpv
                                 ulong cid = ev.ReplyUserdata;
                                 int errCode = ev.Error;
                                 if (errCode < 0) Log.Warn("mpv 异步命令错误 #" + cid + ": " + MpvNative.ErrorString(errCode));
+                                RefreshLiveStateFromWorker();
                                 Post(() =>
                                 {
                                     if (cid > LastAckedCmdId) LastAckedCmdId = cid;
+                                    Paused = _livePaused;
                                     var h = CommandReply;
                                     if (h != null) h(cid, errCode);
                                 });
                             }
                             break;
                         case MpvEventId.FileLoaded:
+                            RefreshLiveStateFromWorker();
                             Post(() => Raise(FileLoaded));
                             break;
                         case MpvEventId.EndFile:
@@ -457,7 +663,13 @@ namespace ScreenboxLite.Mpv
                             }
                             break;
                         case MpvEventId.PlaybackRestart:
-                            Post(() => Raise(PlaybackRestart));
+                            RefreshLiveStateFromWorker();
+                            Post(() =>
+                            {
+                                TimePos = LiveTimePos;
+                                Paused = _livePaused;
+                                Raise(PlaybackRestart);
+                            });
                             break;
                         case MpvEventId.VideoReconfig:
                             Post(() => Raise(VideoReconfig));
@@ -492,13 +704,18 @@ namespace ScreenboxLite.Mpv
             switch (ev.ReplyUserdata)
             {
                 case IdTime:
-                    Post(() => { if (has) TimePos = d; Raise(TimeChanged); });
+                    if (has) Interlocked.Exchange(ref _liveTimePosBits, BitConverter.DoubleToInt64Bits(d));
+                    PostTimeCoalesced();
                     break;
                 case IdDuration:
                     Post(() => { Duration = has ? d : 0; Raise(VideoChanged); });
                     break;
                 case IdPause:
-                    Post(() => { Paused = has && l != 0; Raise(PauseChanged); });
+                    {
+                        bool pausedNow = has && l != 0;
+                        _livePaused = pausedNow;
+                        Post(() => { Paused = pausedNow; Raise(PauseChanged); });
+                    }
                     break;
                 case IdWidth:
                     Post(() => { VideoWidth = has ? (int)l : 0; Raise(VideoChanged); });
@@ -508,7 +725,12 @@ namespace ScreenboxLite.Mpv
                     break;
                 case IdFps:
                 case IdVfFps:
-                    if (has && d > 1 && d < 1000) Post(() => { Fps = d; });
+                    if (has && d > 1 && d < 1000)
+                    {
+                        // 帧率稳定时避免每秒 60 次向 UI 线程派发冗余委托
+                        if (Math.Abs(Fps - d) > 0.005)
+                            Post(() => { Fps = d; });
+                    }
                     break;
                 case IdEof:
                     Post(() => { EofReached = has && l != 0; });
@@ -516,10 +738,24 @@ namespace ScreenboxLite.Mpv
             }
         }
 
+        private void PostTimeCoalesced()
+        {
+            if (_disposed) return;
+            if (Interlocked.CompareExchange(ref _timePostQueued, 1, 0) != 0) return;
+            _ui.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+            {
+                Interlocked.Exchange(ref _timePostQueued, 0);
+                if (_disposed) return;
+                TimePos = LiveTimePos;
+                Raise(TimeChanged);
+            }));
+        }
+
         private void Post(Action a)
         {
             if (_disposed) return;
-            _ui.BeginInvoke(DispatcherPriority.Send, a);
+            // 使用 Normal 优先级而非 Send(10)，防止高频 mpv 事件饿死 WPF Input(5) 与 Render(7) 导致界面假死
+            _ui.BeginInvoke(DispatcherPriority.Normal, a);
         }
 
         private static void Raise(Action a)
@@ -533,12 +769,22 @@ namespace ScreenboxLite.Mpv
             _disposed = true;
             IntPtr h = _h;
             if (h == IntPtr.Zero) return;
-            // 先让事件线程收到 Shutdown 自然退出，再销毁句柄（不能在 wait_event 期间销毁）
+            // 异步发出 quit 并唤醒事件线程，绝不在拥有 HWND 的 UI 线程上阻塞调用同步 mpv_command
             IntPtr[] a = MpvNative.AllocArgs(new[] { "quit" });
-            try { MpvNative.mpv_command(h, a); }
-            finally { MpvNative.FreeArgs(a); }
-            if (_eventThread != null && !_eventThread.Join(3000)) Log.Warn("mpv 事件线程未在 3 秒内退出");
-            _h = IntPtr.Zero;
+            try
+            {
+                MpvNative.mpv_command_async(h, 0, a);
+                MpvNative.mpv_wakeup(h);
+            }
+            finally
+            {
+                MpvNative.FreeArgs(a);
+            }
+            if (_eventThread != null && !_eventThread.Join(2500)) Log.Warn("mpv 事件线程未在 2.5 秒内退出");
+            lock (_grabGate)
+            {
+                _h = IntPtr.Zero;
+            }
             MpvNative.mpv_terminate_destroy(h);
         }
     }

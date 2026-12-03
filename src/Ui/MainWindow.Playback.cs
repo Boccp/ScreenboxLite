@@ -97,6 +97,7 @@ namespace ScreenboxLite.Ui
             };
             Closed += (s, e) =>
             {
+                DisposeGrabWorker();
                 _thumbs.Dispose();
                 _player.Dispose();
                 CleanupHistoryTrash();
@@ -129,6 +130,7 @@ namespace ScreenboxLite.Ui
         {
             if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;
             if (_shotActive) ExitScreenshotMode();
+            ReleaseFrozenBuffers();
             ResetMirrorOnFileChange();
             try
             {
@@ -172,13 +174,13 @@ namespace ScreenboxLite.Ui
         {
             if (_folderVideos.Count <= 1 || _videoIndex < 0)
             {
-                ShowToast("当前文件夹没有更多视频");
+                ShowToast("当前目录没有其他视频");
                 return;
             }
             int next = (_videoIndex + delta + _folderVideos.Count) % _folderVideos.Count;
             string path = _folderVideos[next];
             LoadVideo(path);
-            ShowToast((delta > 0 ? "⏭ 下一个视频: " : "⏮ 上一个视频: ") + Path.GetFileName(path));
+            ShowToast((delta > 0 ? "下一个：" : "上一个：") + Path.GetFileName(path));
         }
 
         private void OnFileLoaded()
@@ -205,8 +207,8 @@ namespace ScreenboxLite.Ui
         {
             bool loaded = _player.CurrentPath != null;
             if (_emptyCard != null) _emptyCard.Visibility = loaded ? Visibility.Collapsed : Visibility.Visible;
-            // 截图模式下隐藏原生窗口，露出 WPF 的冻结帧与选框（原生窗口之上无法绘制 WPF 内容）
-            _videoHost.Visibility = loaded && !_shotActive ? Visibility.Visible : Visibility.Hidden;
+            // 截图模式下当后台冻结帧已抓取就绪时隐藏原生窗口以露出冻结帧与选框；首帧抓取中的数毫秒内保留暂停原画，杜绝黑闪
+            _videoHost.Visibility = loaded && (!_shotActive || !_hasFrozenFrame) ? Visibility.Visible : Visibility.Hidden;
         }
 
         // ======================= 播放控制 =======================
@@ -252,13 +254,12 @@ namespace ScreenboxLite.Ui
             double sec;
             if (!TryParseTime(_jumpBox.Text, out sec))
             {
-                ShowToast("时间格式无效，示例: 01:25 或 85.5");
+                ShowToast("时间格式示例：01:25 或 85.5");
                 return false;
             }
             _player.SetPause(true);
             _nav.SeekTo(sec, true);
             FocusMain();
-            ShowToast("已精准定位至 " + FormatTime(sec));
             if (thenCapture) _afterSettled = CaptureFullFrameNow;
             return true;
         }
@@ -454,14 +455,14 @@ namespace ScreenboxLite.Ui
             ApplyVolumeToPlayer();
             UpdateVolumeUi();
             _settings.Save();
-            ShowToast(_settings.VolumeZeroLocked ? "🔒 已开启音量彻底锁零（音量强制归 0 并锁定）" : "🔓 已解除音量锁零，现在可从 0% 重新调节音量");
+            ShowToast(_settings.VolumeZeroLocked ? "音量已锁定为 0" : "已解除音量锁定");
         }
 
         private void SetVolume(double v, bool toast)
         {
             if (_settings.VolumeZeroLocked)
             {
-                if (toast) ShowToast("🔒 音量已彻底锁定为 0，请先点击「🔒 锁0」解锁后再调整");
+                if (toast) ShowToast("音量已锁定为 0，点「锁0」解锁");
                 return;
             }
             _settings.Volume = Clamp(v, 0, 1);
@@ -469,21 +470,21 @@ namespace ScreenboxLite.Ui
             ApplyVolumeToPlayer();
             UpdateVolumeUi();
             _settings.Save();
-            if (toast) ShowToast(_settings.IsMuted ? "🔇 已静音" : "🔊 音量: " + (int)Math.Round(_settings.Volume * 100) + "%（已自动记忆）");
+            if (toast) ShowToast(_settings.IsMuted ? "已静音" : "音量 " + (int)Math.Round(_settings.Volume * 100) + "%");
         }
 
         private void ToggleMute()
         {
             if (_settings.VolumeZeroLocked)
             {
-                ShowToast("🔒 音量已彻底锁定为 0，请先点击「🔒 锁0」按钮解锁");
+                ShowToast("音量已锁定为 0，点「锁0」解锁");
                 return;
             }
             _settings.IsMuted = !_settings.IsMuted;
             ApplyVolumeToPlayer();
             UpdateVolumeUi();
             _settings.Save();
-            ShowToast(_settings.IsMuted ? "🔇 已静音（已自动记忆）" : "🔊 取消静音: " + (int)Math.Round(_settings.Volume * 100) + "%");
+            ShowToast(_settings.IsMuted ? "已静音" : "音量 " + (int)Math.Round(_settings.Volume * 100) + "%");
         }
 
         private void VolumeArea_MouseDown(object sender, MouseButtonEventArgs e)
@@ -491,7 +492,7 @@ namespace ScreenboxLite.Ui
             e.Handled = true;
             if (_settings.VolumeZeroLocked)
             {
-                ShowToast("🔒 音量已彻底锁定为 0，请先点击「锁0」按钮解锁后再从 0 调节");
+                ShowToast("音量已锁定为 0，点「锁0」解锁");
                 return;
             }
             _volumeArea.CaptureMouse();

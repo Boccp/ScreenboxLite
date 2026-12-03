@@ -24,7 +24,7 @@ namespace ScreenboxLite.Ui
         public BitmapSource Preview;
         public bool IsDeleted;
 
-        // 原位状态切换控件引用（删除/恢复时不改变卡片槽位，零跳动）
+        // 按需展开抽屉时物化的控件引用（抽屉关闭时自动回收，避免后台堆积数百个高分卡片与 GPU 纹理）
         public Border CardBorder;
         public Image ThumbImage;
         public Border DeletedBadge;
@@ -33,17 +33,35 @@ namespace ScreenboxLite.Ui
         public Button DeleteBtn;
         public Button RestoreBtn;
         public Button LocateBtn;
+
+        public void DetachVisuals()
+        {
+            if (ThumbImage != null) ThumbImage.Source = null;
+            CardBorder = null;
+            ThumbImage = null;
+            DeletedBadge = null;
+            TitleText = null;
+            SubText = null;
+            DeleteBtn = null;
+            RestoreBtn = null;
+            LocateBtn = null;
+        }
     }
 
     /// <summary>
-    /// 底部「历史截图队列」抽屉面板：
-    ///  - 替代遮挡底栏的自动悬浮弹窗；
-    ///  - 大尺寸高清卡片视图（368×276），支持一键单点删除；
-    ///  - 删除后文件立即移入会话临时回收区，原卡片位置保留「恢复误删」按钮，一键无损原位恢复。
+    /// 底部「历史截图队列」抽屉面板（v2.0.8 按需物化 + 分页渲染 + 预览内存封顶架构）：
+    ///  - 平时截图（抽屉未打开）时仅记录轻量元数据并更新计数，0 个 WPF 控件创建、0 次 WrapPanel 重排，第 5000 张与第 1 张同样瞬时；
+    ///  - 仅保留最近 48 张轻量缩略图常驻内存（总计 ≤ 15 MB），更早条目自动卸载内存并在用户滚动查看时按需从磁盘秒级重读；
+    ///  - 展开抽屉时每次按页渲染 36 张卡片（滚动到底部自动加载下一页），收起抽屉立即释放全部卡片可视树与纹理句柄。
     /// </summary>
     internal sealed partial class MainWindow
     {
+        internal const int MaxInMemoryHistoryPreviews = 48;
+        internal const int HistoryPageSize = 36;
+
         private readonly List<ShotHistoryItem> _historyItems = new List<ShotHistoryItem>();
+        private int _activeHistoryCount;
+        private int _renderedHistoryCount;
         private readonly string _sessionTrashDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "ScreenboxLite_UndoTrash_" + Process.GetCurrentProcess().Id);
 
         private Button _historyBtn;
@@ -55,6 +73,8 @@ namespace ScreenboxLite.Ui
         private Popup _historyPopup;
         private Border _historyRootBorder;
         private WrapPanel _historyWrapPanel;
+        private Button _historyLoadMoreBtn;
+        private TextBlock _historyLoadMoreText;
         private ScrollViewer _historyScroll;
         private TextBlock _historyHeaderSummary;
         private StackPanel _historyEmptyState;
@@ -62,19 +82,8 @@ namespace ScreenboxLite.Ui
 
         internal bool IsHistoryPopupOpen { get { return _historyPopup != null && _historyPopup.IsOpen; } }
         internal IList<ShotHistoryItem> HistoryItemsForTest { get { return _historyItems; } }
-
-        internal int ActiveHistoryCount
-        {
-            get
-            {
-                int n = 0;
-                for (int i = 0; i < _historyItems.Count; i++)
-                {
-                    if (!_historyItems[i].IsDeleted) n++;
-                }
-                return n;
-            }
-        }
+        internal int MaterializedCardCountForTest { get { return _historyWrapPanel != null ? _historyWrapPanel.Children.Count : 0; } }
+        internal int ActiveHistoryCount { get { return _activeHistoryCount; } }
 
         private Button BuildHistoryTriggerButton()
         {
@@ -182,7 +191,7 @@ namespace ScreenboxLite.Ui
             Grid.SetRow(header, 0);
             layout.Children.Add(header);
 
-            // 主体内容区（大尺寸卡片网格 + 空状态提示）
+            // 主体内容区（按页加载的大尺寸卡片网格 + 空状态提示）
             var bodyGrid = new Grid();
             var innerBorder = new Border
             {
@@ -193,15 +202,45 @@ namespace ScreenboxLite.Ui
                 Padding = new Thickness(8)
             };
 
+            var scrollStack = new StackPanel { Orientation = Orientation.Vertical };
             _historyWrapPanel = new WrapPanel { Orientation = Orientation.Horizontal };
+            scrollStack.Children.Add(_historyWrapPanel);
+
+            _historyLoadMoreText = new TextBlock
+            {
+                Text = "加载更早的截图",
+                FontSize = 12,
+                Foreground = Theme.Accent,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            _historyLoadMoreBtn = Theme.MakeFlexButton(_historyLoadMoreText, 34, 18, false);
+            _historyLoadMoreBtn.HorizontalAlignment = HorizontalAlignment.Center;
+            _historyLoadMoreBtn.Margin = new Thickness(0, 10, 0, 12);
+            _historyLoadMoreBtn.Visibility = Visibility.Collapsed;
+            _historyLoadMoreBtn.Click += (s, e) =>
+            {
+                AppendNextHistoryPage();
+                FocusMain();
+            };
+            scrollStack.Children.Add(_historyLoadMoreBtn);
+
             _historyScroll = new ScrollViewer
             {
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
                 HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
                 Focusable = false,
-                Content = _historyWrapPanel
+                Content = scrollStack
             };
             Theme.StyleDarkScrollViewer(_historyScroll);
+            _historyScroll.ScrollChanged += (s, e) =>
+            {
+                if (!IsHistoryPopupOpen || _renderedHistoryCount >= _historyItems.Count) return;
+                if (e.VerticalChange > 0 && _historyScroll.ScrollableHeight > 0 &&
+                    _historyScroll.VerticalOffset >= _historyScroll.ScrollableHeight - 160)
+                {
+                    AppendNextHistoryPage();
+                }
+            };
             innerBorder.Child = _historyScroll;
             bodyGrid.Children.Add(innerBorder);
 
@@ -213,15 +252,15 @@ namespace ScreenboxLite.Ui
             };
             _historyEmptyState.Children.Add(new TextBlock
             {
-                Text = "本次会话还没有保存截图",
-                FontSize = 15.5,
+                Text = "还没有截图",
+                FontSize = 15,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = Theme.TextDim,
                 HorizontalAlignment = HorizontalAlignment.Center
             });
             _historyEmptyState.Children.Add(new TextBlock
             {
-                Text = "在播放界面按 [~] 键框选并保存截图后，会自动排入此处（支持大图检视、单点删除与原位恢复误删）",
+                Text = "播放时按 ~ 截取当前画面",
                 FontSize = 12,
                 Foreground = Theme.TextFaint,
                 Margin = new Thickness(0, 8, 0, 0),
@@ -247,7 +286,11 @@ namespace ScreenboxLite.Ui
                 EnsureHistoryPopupNoActivate();
                 FocusMain();
             };
-            _historyPopup.Closed += (s, e) => UpdateHistoryButtonUi();
+            _historyPopup.Closed += (s, e) =>
+            {
+                ReleaseHistoryPopupVisuals();
+                UpdateHistoryButtonUi();
+            };
         }
 
         private void EnsureHistoryPopupNoActivate()
@@ -283,6 +326,7 @@ namespace ScreenboxLite.Ui
             {
                 if (_shotActive) ExitScreenshotMode();
                 RepositionHistoryPopup();
+                RebuildHistoryPopupInitialPage();
                 _historyPopup.IsOpen = true;
                 UpdateHistoryButtonUi();
                 FocusMain();
@@ -294,8 +338,90 @@ namespace ScreenboxLite.Ui
             if (_historyPopup != null && _historyPopup.IsOpen)
             {
                 _historyPopup.IsOpen = false;
+                ReleaseHistoryPopupVisuals();
                 UpdateHistoryButtonUi();
             }
+        }
+
+        private void RebuildHistoryPopupInitialPage()
+        {
+            if (_historyWrapPanel == null) return;
+            ReleaseHistoryPopupVisuals();
+            int count = Math.Min(_historyItems.Count, HistoryPageSize);
+            for (int i = 0; i < count; i++)
+            {
+                _historyWrapPanel.Children.Add(BuildHistoryCard(_historyItems[i]));
+            }
+            _renderedHistoryCount = count;
+            UpdateHistoryLoadMoreUi();
+            if (_historyScroll != null) _historyScroll.ScrollToTop();
+        }
+
+        private void AppendNextHistoryPage()
+        {
+            if (_historyWrapPanel == null || _renderedHistoryCount >= _historyItems.Count) return;
+            int target = Math.Min(_historyItems.Count, _renderedHistoryCount + HistoryPageSize);
+            for (int i = _renderedHistoryCount; i < target; i++)
+            {
+                _historyWrapPanel.Children.Add(BuildHistoryCard(_historyItems[i]));
+            }
+            _renderedHistoryCount = target;
+            UpdateHistoryLoadMoreUi();
+        }
+
+        private void UpdateHistoryLoadMoreUi()
+        {
+            if (_historyLoadMoreBtn == null) return;
+            int remain = _historyItems.Count - _renderedHistoryCount;
+            if (remain > 0)
+            {
+                _historyLoadMoreText.Text = string.Format("继续加载更早的截图（剩余 {0} 张）", remain);
+                _historyLoadMoreBtn.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                _historyLoadMoreBtn.Visibility = Visibility.Collapsed;
+            }
+        }
+
+        private void ReleaseHistoryPopupVisuals()
+        {
+            if (_historyWrapPanel != null && _historyWrapPanel.Children.Count > 0)
+            {
+                for (int i = 0; i < _renderedHistoryCount && i < _historyItems.Count; i++)
+                {
+                    _historyItems[i].DetachVisuals();
+                }
+                _historyWrapPanel.Children.Clear();
+            }
+            _renderedHistoryCount = 0;
+            if (_historyLoadMoreBtn != null) _historyLoadMoreBtn.Visibility = Visibility.Collapsed;
+            TrimOldHistoryPreviews();
+        }
+
+        private void TrimOldHistoryPreviews()
+        {
+            for (int i = MaxInMemoryHistoryPreviews; i < _historyItems.Count; i++)
+            {
+                if (_historyItems[i].CardBorder == null && _historyItems[i].Preview != null)
+                {
+                    _historyItems[i].Preview = null;
+                }
+            }
+        }
+
+        private static BitmapSource EnsureItemPreview(ShotHistoryItem item)
+        {
+            if (item == null) return null;
+            if (item.Preview != null) return item.Preview;
+
+            item.Sync.WaitCompleted(800);
+            string diskPath = item.IsDeleted ? item.TrashPath : item.FilePath;
+            if (!string.IsNullOrEmpty(diskPath) && File.Exists(diskPath))
+            {
+                item.Preview = ScreenshotWriter.LoadThumbFromFile(diskPath, 384);
+            }
+            return item.Preview;
         }
 
         internal void RepositionHistoryPopup()
@@ -312,12 +438,29 @@ namespace ScreenboxLite.Ui
             _historyPopup.VerticalOffset = -ph - 6;
         }
 
+        internal ShotHistoryItem CreateAndSaveHistoryItemFromBgr32(byte[] pixels, int width, int height, int stride, string saveFolder)
+        {
+            var item = new ShotHistoryItem
+            {
+                MetaText = string.Format("{0} × {1}  ·  {2:HH:mm:ss}", width, height, DateTime.Now),
+                Preview = ScreenshotWriter.MakePreviewThumbFromBgr32(pixels, width, height, stride, 384),
+                IsDeleted = false
+            };
+            string path = ScreenshotWriter.SaveBgr32(pixels, width, height, stride, saveFolder, ex =>
+                Dispatcher.BeginInvoke(new Action(() => ShowToast("截图写入失败: " + ex.Message))), item.Sync);
+            item.FilePath = path;
+            item.FileName = System.IO.Path.GetFileName(path);
+
+            RegisterNewHistoryItem(item);
+            return item;
+        }
+
         internal ShotHistoryItem CreateAndSaveHistoryItem(BitmapSource bmp, string saveFolder)
         {
             var item = new ShotHistoryItem
             {
                 MetaText = string.Format("{0} × {1}  ·  {2:HH:mm:ss}", bmp.PixelWidth, bmp.PixelHeight, DateTime.Now),
-                Preview = ScreenshotWriter.MakePreviewThumb(bmp, 640),
+                Preview = ScreenshotWriter.MakePreviewThumb(bmp, 384),
                 IsDeleted = false
             };
             string path = ScreenshotWriter.Save(bmp, saveFolder, ex =>
@@ -325,15 +468,35 @@ namespace ScreenboxLite.Ui
             item.FilePath = path;
             item.FileName = System.IO.Path.GetFileName(path);
 
-            UIElement card = BuildHistoryCard(item);
+            RegisterNewHistoryItem(item);
+            return item;
+        }
+
+        private void RegisterNewHistoryItem(ShotHistoryItem item)
+        {
             _historyItems.Insert(0, item);
-            if (_historyWrapPanel != null)
+            _activeHistoryCount++;
+
+            // 超出常驻上限的旧条目立即卸载内存预览图（磁盘文件完整保留，滚动查看时按需秒级重读）
+            if (_historyItems.Count > MaxInMemoryHistoryPreviews)
             {
-                _historyWrapPanel.Children.Insert(0, card);
+                ShotHistoryItem evicted = _historyItems[MaxInMemoryHistoryPreviews];
+                if (evicted.CardBorder == null)
+                {
+                    evicted.Preview = null;
+                }
+            }
+
+            // 仅在抽屉当前已打开时才向 WrapPanel 插入可视卡片；平时连截 0 控件分配、0 布局开销
+            if (IsHistoryPopupOpen && _historyWrapPanel != null)
+            {
+                _historyWrapPanel.Children.Insert(0, BuildHistoryCard(item));
+                _renderedHistoryCount++;
+                UpdateHistoryLoadMoreUi();
                 if (_historyScroll != null) _historyScroll.ScrollToTop();
             }
+
             RefreshHistoryCounters();
-            return item;
         }
 
         private UIElement BuildHistoryCard(ShotHistoryItem item)
@@ -367,10 +530,10 @@ namespace ScreenboxLite.Ui
             var stageGrid = new Grid();
             var img = new Image
             {
-                Source = item.Preview,
+                Source = EnsureItemPreview(item),
                 Stretch = Stretch.Uniform
             };
-            RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
+            RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.LowQuality);
             item.ThumbImage = img;
             stageGrid.Children.Add(img);
 
@@ -448,7 +611,7 @@ namespace ScreenboxLite.Ui
             delBtn.Background = Theme.DangerBg;
             delBtn.Foreground = Theme.DangerText;
             delBtn.BorderBrush = Theme.DangerBorder;
-            delBtn.ToolTip = "单点立即删除此截图（删除后原卡片位置可一键恢复误删）";
+            delBtn.ToolTip = "删除此截图（可在当前位置恢复）";
             delBtn.Click += (s, e) =>
             {
                 DeleteHistoryItem(item);
@@ -457,13 +620,13 @@ namespace ScreenboxLite.Ui
             item.DeleteBtn = delBtn;
             actionStack.Children.Add(delBtn);
 
-            var restoreBtn = Theme.MakeFlexButton(Theme.IconLabel(Theme.GeoRestore, "恢复误删", Theme.SuccessText, 12, 11.5), 28, 10, false);
+            var restoreBtn = Theme.MakeFlexButton(Theme.IconLabel(Theme.GeoRestore, "恢复", Theme.SuccessText, 12, 11.5), 28, 10, false);
             restoreBtn.FontWeight = FontWeights.Bold;
             restoreBtn.Background = Theme.SuccessBg;
             restoreBtn.Foreground = Theme.SuccessText;
             restoreBtn.BorderBrush = Theme.SuccessBorder;
             restoreBtn.Visibility = Visibility.Collapsed;
-            restoreBtn.ToolTip = "将刚才删除的截图无损恢复回原目录原文件名";
+            restoreBtn.ToolTip = "恢复到原路径";
             restoreBtn.Click += (s, e) =>
             {
                 RestoreHistoryItem(item);
@@ -507,7 +670,7 @@ namespace ScreenboxLite.Ui
                 item.DeletedBadge.Visibility = Visibility.Visible;
                 item.TitleText.Text = "已删除 · " + item.FileName;
                 item.TitleText.Foreground = Theme.TextFaint;
-                item.SubText.Text = "原文件已移出，点击右侧可原位恢复";
+                item.SubText.Text = "文件已移出";
                 item.SubText.Foreground = Theme.FlipActiveText;
                 item.LocateBtn.Visibility = Visibility.Collapsed;
                 item.DeleteBtn.Visibility = Visibility.Collapsed;
@@ -533,15 +696,16 @@ namespace ScreenboxLite.Ui
                     }
                     item.IsDeleted = true;
                 }
+                if (_activeHistoryCount > 0) _activeHistoryCount--;
                 ApplyHistoryCardVisualState(item);
                 RefreshHistoryCounters();
-                ShowToast("已删除截图: " + item.FileName + "（可在历史队列原位恢复）");
+                ShowToast("已删除 " + item.FileName);
                 return true;
             }
             catch (Exception ex)
             {
                 Log.Warn(ex, "删除截图失败 " + item.FilePath);
-                ShowToast("删除失败: " + ex.Message);
+                ShowToast("删除失败：" + ex.Message);
                 return false;
             }
         }
@@ -555,7 +719,7 @@ namespace ScreenboxLite.Ui
                 {
                     if (string.IsNullOrEmpty(item.TrashPath) || !File.Exists(item.TrashPath))
                     {
-                        ShowToast("恢复数据不存在，无法恢复");
+                        ShowToast("恢复文件不存在");
                         return false;
                     }
                     string targetDir = System.IO.Path.GetDirectoryName(item.FilePath);
@@ -565,15 +729,16 @@ namespace ScreenboxLite.Ui
                     item.TrashPath = null;
                     item.IsDeleted = false;
                 }
+                _activeHistoryCount++;
                 ApplyHistoryCardVisualState(item);
                 RefreshHistoryCounters();
-                ShowToast("已恢复误删截图: " + item.FileName);
+                ShowToast("已恢复 " + item.FileName);
                 return true;
             }
             catch (Exception ex)
             {
                 Log.Warn(ex, "恢复截图失败 " + item.FilePath);
-                ShowToast("恢复失败: " + ex.Message);
+                ShowToast("恢复失败：" + ex.Message);
                 return false;
             }
         }
@@ -582,7 +747,7 @@ namespace ScreenboxLite.Ui
         {
             if (string.IsNullOrEmpty(path) || !File.Exists(path))
             {
-                ShowToast("该截图文件不存在或已被外部移除");
+                ShowToast("文件不存在");
                 return;
             }
             try
@@ -592,13 +757,13 @@ namespace ScreenboxLite.Ui
             }
             catch (Exception ex)
             {
-                ShowToast("定位文件失败: " + ex.Message);
+                ShowToast("定位失败：" + ex.Message);
             }
         }
 
         private void RefreshHistoryCounters()
         {
-            int active = ActiveHistoryCount;
+            int active = _activeHistoryCount;
             int deleted = _historyItems.Count - active;
             if (_historyEmptyState != null)
             {
@@ -607,8 +772,8 @@ namespace ScreenboxLite.Ui
             if (_historyHeaderSummary != null)
             {
                 _historyHeaderSummary.Text = deleted > 0
-                    ? string.Format("（有效 {0} 张 · 待恢复 {1} 张  |  目录: {2}）", active, deleted, _settings.SaveFolderPath)
-                    : string.Format("（本次共 {0} 张  |  目录: {1}）", active, _settings.SaveFolderPath);
+                    ? string.Format("{0} 张 · 已删 {1} 张  |  {2}", active, deleted, _settings.SaveFolderPath)
+                    : string.Format("{0} 张  |  {1}", active, _settings.SaveFolderPath);
             }
             UpdateHistoryButtonUi();
         }
@@ -616,7 +781,7 @@ namespace ScreenboxLite.Ui
         private void UpdateHistoryButtonUi()
         {
             if (_historyBtn == null) return;
-            int active = ActiveHistoryCount;
+            int active = _activeHistoryCount;
             bool open = IsHistoryPopupOpen;
 
             if (_historyCountText != null) _historyCountText.Text = active.ToString();

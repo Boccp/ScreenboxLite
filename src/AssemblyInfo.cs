@@ -1,7 +1,7 @@
 using System.Reflection;
 
 [assembly: AssemblyTitle("ScreenboxLite")]
-[assembly: AssemblyProduct("Screenbox (截图增强版)")]
-[assembly: AssemblyDescription("精确逐帧找帧 + 原画裁剪截图的视频播放器（libmpv 引擎）")]
-[assembly: AssemblyVersion("2.0.7.0")]
-[assembly: AssemblyFileVersion("2.0.7.0")]
+[assembly: AssemblyProduct("Screenbox")]
+[assembly: AssemblyDescription("Windows 视频播放与逐帧裁剪截图工具")]
+[assembly: AssemblyVersion("2.0.8.0")]
+[assembly: AssemblyFileVersion("2.0.8.0")]

@@ -135,10 +135,10 @@ namespace ScreenboxLite.Ui
             Pump();
         }
 
-        /// <summary>当前“逻辑位置”：有在途/待执行操作时取目标时间，否则取 mpv 实际时间。</summary>
+        /// <summary>当前“逻辑位置”：有在途/待执行操作时取目标时间，否则取 mpv 实时无锁时间。</summary>
         public double BaseTime()
         {
-            return Busy ? TargetTime : _player.GetDouble("time-pos", _player.TimePos);
+            return Busy ? TargetTime : _player.LiveTimePos;
         }
 
         private void EnsurePaused()
@@ -162,7 +162,7 @@ namespace ScreenboxLite.Ui
             int n = _pendingFrames;
             if (n == 0) return;
             _pendingFrames = 0;
-            double now = _player.GetDouble("time-pos", _player.TimePos);
+            double now = _player.LiveTimePos;
             double fd = _player.FrameDuration;
 
             if (n < 0 && now <= fd * 0.25)
@@ -248,7 +248,7 @@ namespace ScreenboxLite.Ui
         private void CheckStepForwardDone()
         {
             if (_inFlight != Op.StepForward || _player.LastAckedCmdId < _inFlightCmdId) return;
-            if (_player.IsPausedNow() || _player.EofReached) Finish();
+            if (_player.LivePaused || _player.EofReached) Finish();
         }
 
         private void Finish()
@@ -264,7 +264,7 @@ namespace ScreenboxLite.Ui
             if (!Busy)
             {
                 _player.EndStepping();
-                TargetTime = _player.GetDouble("time-pos", _player.TimePos);
+                TargetTime = _player.LiveTimePos;
                 var h = Settled;
                 if (h != null) h();
             }

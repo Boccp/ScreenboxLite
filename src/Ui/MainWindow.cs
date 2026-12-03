@@ -226,13 +226,13 @@ namespace ScreenboxLite.Ui
 
             _topLeftPanel = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
             var openBtn = Theme.MakeFlexButton(Theme.IconLabel(Theme.GeoFolder, "打开视频", Theme.TextDim), 32, 11, false);
-            openBtn.ToolTip = "打开本地视频文件 (Ctrl+O，或直接将视频拖入窗口)";
+            openBtn.ToolTip = "打开视频文件 (Ctrl+O)";
             openBtn.Click += (s, e) => OpenFilePicker();
             _topLeftPanel.Children.Add(openBtn);
 
             var shotBtn = Theme.MakeFlexButton(Theme.IconLabel(Theme.GeoCrop, "截图模式 (~)", Theme.Accent), 32, 12, true);
             shotBtn.Margin = new Thickness(8, 0, 0, 0);
-            shotBtn.ToolTip = "进入/确认无损原画框选截图（快捷键 ~，画面比例与位置零跳动）";
+            shotBtn.ToolTip = "进入或保存框选截图 (~)";
             shotBtn.Click += (s, e) => HandleTilde();
             _topLeftPanel.Children.Add(shotBtn);
 
@@ -243,7 +243,7 @@ namespace ScreenboxLite.Ui
             normFlipContent.Children.Add(_normalFlipText);
             _normalFlipBtn = Theme.MakeFlexButton(normFlipContent, 32, 10, false);
             _normalFlipBtn.Margin = new Thickness(8, 0, 0, 0);
-            _normalFlipBtn.ToolTip = "水平镜像翻转视频画面与截图（快捷键 Tab，播放与截图模式通用，切换视频或关闭软件后自动重置）";
+            _normalFlipBtn.ToolTip = "水平镜像画面与截图 (Tab)，切换视频后重置";
             _normalFlipBtn.Click += (s, e) => ToggleHorizontalMirror();
             _topLeftPanel.Children.Add(_normalFlipBtn);
             _topNormalHeader.Children.Add(_topLeftPanel);
@@ -283,7 +283,7 @@ namespace ScreenboxLite.Ui
 
             _titleText = new TextBlock
             {
-                Text = "未打开视频 — 拖入视频或点击左上角「打开视频」开始",
+                Text = "未打开视频",
                 Foreground = Theme.TextDim,
                 FontSize = 13,
                 TextTrimming = TextTrimming.CharacterEllipsis,
@@ -375,20 +375,20 @@ namespace ScreenboxLite.Ui
             flipContent.Children.Add(_shotFlipText);
             _shotFlipBtn = Theme.MakeFlexButton(flipContent, 28, 9, false);
             _shotFlipBtn.Margin = new Thickness(10, 0, 0, 0);
-            _shotFlipBtn.ToolTip = "水平镜像翻转画面与保存结果（快捷键 Tab，保存后保持翻转，切换视频或关闭软件后自动重置）";
+            _shotFlipBtn.ToolTip = "水平镜像画面与截图 (Tab)，切换视频后重置";
             _shotFlipBtn.Click += (s, e) => ToggleHorizontalMirror();
             shotLeft.Children.Add(_shotFlipBtn);
 
             var restoreCropBtn = Theme.MakeFlexButton(Theme.IconLabel(Theme.GeoRestore, "上次框 (R)", Theme.TextMain, 12, 11.5), 28, 9, false);
             restoreCropBtn.Margin = new Thickness(6, 0, 0, 0);
-            restoreCropBtn.ToolTip = "一键恢复上一次保存时使用的裁剪框位置 (快捷键 R)";
+            restoreCropBtn.ToolTip = "恢复上次裁剪选框 (R)";
             restoreCropBtn.Click += (s, e) => RestoreLastCrop();
             shotLeft.Children.Add(restoreCropBtn);
             shotInner.Children.Add(shotLeft);
 
             var shotTip = new TextBlock
             {
-                Text = "左键拖拽或双点定框  ·  [~ / Enter] 保存  ·  [滚轮 / S+AD] 换帧  ·  [右键 / Esc] 上一步",
+                Text = "拖拽或双点定框  ·  ~ 保存  ·  滚轮换帧  ·  右键上一步",
                 Foreground = Theme.Frozen(Color.FromRgb(186, 224, 238)),
                 FontSize = 11.5,
                 TextTrimming = TextTrimming.CharacterEllipsis,
@@ -544,18 +544,11 @@ namespace ScreenboxLite.Ui
 
             emptyStack.Children.Add(new TextBlock
             {
-                Text = "拖入视频文件，或点击下方按钮开始",
-                FontSize = 17,
+                Text = "拖入视频文件开始播放",
+                FontSize = 16.5,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = Theme.TextMain,
-                HorizontalAlignment = HorizontalAlignment.Center
-            });
-            emptyStack.Children.Add(new TextBlock
-            {
-                Text = "专为边看视频边精准逐帧定位与原画无损裁剪而设计",
-                FontSize = 12.5,
-                Foreground = Theme.TextDim,
-                Margin = new Thickness(0, 6, 0, 18),
+                Margin = new Thickness(0, 0, 0, 18),
                 HorizontalAlignment = HorizontalAlignment.Center
             });
 
@@ -564,15 +557,15 @@ namespace ScreenboxLite.Ui
             keyGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             for (int r = 0; r < 3; r++) keyGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-            AddShortcutHint(keyGrid, 0, 0, "~ 波浪键", "进入框选截图 / 再次按保存");
-            AddShortcutHint(keyGrid, 0, 1, "滚轮 / , .", "零延迟逐帧后退 / 逐帧前进");
-            AddShortcutHint(keyGrid, 1, 0, "按住 A / D", "5 倍速快退 / 快进 (S+AD 单帧)");
-            AddShortcutHint(keyGrid, 1, 1, "1 / 2 / 3", "跳 5s / 20s / 60s (按 E 后退)");
-            AddShortcutHint(keyGrid, 2, 0, "Tab / R", "随时水平镜像 / 恢复上次选框");
-            AddShortcutHint(keyGrid, 2, 1, "右键 / Esc", "逐级撤销调框与退出截图模式");
+            AddShortcutHint(keyGrid, 0, 0, "~", "进入截图 / 保存");
+            AddShortcutHint(keyGrid, 0, 1, "滚轮 / , .", "上一帧 / 下一帧");
+            AddShortcutHint(keyGrid, 1, 0, "按住 A / D", "5 倍速快退 / 快进");
+            AddShortcutHint(keyGrid, 1, 1, "1 / 2 / 3", "进 5s / 20s / 60s (E 后退)");
+            AddShortcutHint(keyGrid, 2, 0, "Tab / R", "水平镜像 / 上次选框");
+            AddShortcutHint(keyGrid, 2, 1, "右键 / Esc", "撤销选框 / 退出截图");
             emptyStack.Children.Add(keyGrid);
 
-            var emptyOpen = Theme.MakeFlexButton(Theme.IconLabel(Theme.GeoFolder, "选择视频文件打开 (Ctrl+O)", Theme.Accent, 14, 13), 38, 22, true);
+            var emptyOpen = Theme.MakeFlexButton(Theme.IconLabel(Theme.GeoFolder, "打开视频 (Ctrl+O)", Theme.Accent, 14, 13), 38, 22, true);
             emptyOpen.HorizontalAlignment = HorizontalAlignment.Center;
             emptyOpen.Click += (s, e) => OpenFilePicker();
             emptyStack.Children.Add(emptyOpen);
@@ -687,7 +680,7 @@ namespace ScreenboxLite.Ui
             _magnifierCoord = new TextBlock { Text = "X: 0, Y: 0", FontFamily = Theme.Mono, FontSize = 11.5, Foreground = Theme.TextMain, Margin = new Thickness(0, 6, 0, 3) };
             magStack.Children.Add(_magnifierCoord);
             var colorRow = new StackPanel { Orientation = Orientation.Horizontal };
-            _magnifierSwatch = new Border { Width = 14, Height = 14, Background = Brushes.Black, BorderBrush = Brushes.White, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(2), Margin = new Thickness(0, 0, 6, 0) };
+            _magnifierSwatch = new Border { Width = 14, Height = 14, Background = _magnifierSwatchBrush, BorderBrush = Brushes.White, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(2), Margin = new Thickness(0, 0, 6, 0) };
             _magnifierColor = new TextBlock { Text = "#000000", FontFamily = Theme.Mono, FontSize = 11.5, Foreground = Brushes.White, VerticalAlignment = VerticalAlignment.Center };
             colorRow.Children.Add(_magnifierSwatch);
             colorRow.Children.Add(_magnifierColor);
@@ -752,7 +745,7 @@ namespace ScreenboxLite.Ui
             var transportCapsule = Theme.MakeCapsule(new Thickness(3, 2, 3, 2));
             var transportRow = new StackPanel { Orientation = Orientation.Horizontal };
             var prevBtn = Theme.MakeCapsuleButton(Theme.MakeIcon(Theme.GeoPrev, Theme.TextMain, 12), 30, 28);
-            prevBtn.ToolTip = "切换同目录上一个视频 (PageUp / Shift+P)";
+            prevBtn.ToolTip = "上一个视频 (PageUp)";
             prevBtn.Click += (s, e) => SwitchNeighbor(-1);
             transportRow.Children.Add(prevBtn);
 
@@ -761,12 +754,12 @@ namespace ScreenboxLite.Ui
             _playBtn.Margin = new Thickness(2, 0, 2, 0);
             _playBtn.Background = Theme.AccentBtnBg;
             _playBtn.BorderBrush = Theme.Frozen(Color.FromArgb(90, 0, 200, 240));
-            _playBtn.ToolTip = "播放 / 暂停 (Space / K / 单击画面)";
+            _playBtn.ToolTip = "播放 / 暂停 (Space)";
             _playBtn.Click += (s, e) => TogglePlayPause();
             transportRow.Children.Add(_playBtn);
 
             var nextBtn = Theme.MakeCapsuleButton(Theme.MakeIcon(Theme.GeoNext, Theme.TextMain, 12), 30, 28);
-            nextBtn.ToolTip = "切换同目录下一个视频 (PageDown / Shift+N)";
+            nextBtn.ToolTip = "下一个视频 (PageDown)";
             nextBtn.Click += (s, e) => SwitchNeighbor(1);
             transportRow.Children.Add(nextBtn);
             transportCapsule.Child = transportRow;
@@ -782,7 +775,7 @@ namespace ScreenboxLite.Ui
             _stepBackText = new TextBlock { Text = "-1帧", FontSize = 11.5, Margin = new Thickness(3, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
             backContent.Children.Add(_stepBackText);
             _stepBackBtn = Theme.MakeCapsuleButton(backContent, 52, 28);
-            _stepBackBtn.ToolTip = "后退 1 帧 (快捷键 , 逗号 或 S+A)";
+            _stepBackBtn.ToolTip = "上一帧 (, 或 S+A)";
             _stepBackBtn.Click += (s, e) => { _nav.StepFrames(-1); UpdateTimeUi(true); };
             stepRow.Children.Add(_stepBackBtn);
 
@@ -793,7 +786,7 @@ namespace ScreenboxLite.Ui
             fwdContent.Children.Add(_stepFwdText);
             fwdContent.Children.Add(Theme.MakeIcon(Theme.GeoStepFwd, Theme.TextDim, 10.5));
             _stepFwdBtn = Theme.MakeCapsuleButton(fwdContent, 52, 28);
-            _stepFwdBtn.ToolTip = "前进 1 帧 (快捷键 . 句号 或 S+D)";
+            _stepFwdBtn.ToolTip = "下一帧 (. 或 S+D)";
             _stepFwdBtn.Click += (s, e) => { _nav.StepFrames(1); UpdateTimeUi(true); };
             stepRow.Children.Add(_stepFwdBtn);
 
@@ -841,8 +834,7 @@ namespace ScreenboxLite.Ui
                 FontFamily = Theme.Mono,
                 FontSize = 11,
                 Foreground = Theme.TextFaint,
-                Margin = new Thickness(0, 1, 0, 0),
-                ToolTip = "当前精确帧号与视频帧率"
+                Margin = new Thickness(0, 1, 0, 0)
             };
             _readoutStack.Children.Add(_frameText);
             _bottomLeftPanel.Children.Add(_readoutStack);
@@ -876,7 +868,7 @@ namespace ScreenboxLite.Ui
                 FontSize = 12,
                 VerticalContentAlignment = VerticalAlignment.Center,
                 Padding = new Thickness(6, 0, 6, 0),
-                ToolTip = "输入秒数(如 85.5)或时间(如 01:25 或 00:01:25.500)，按回车精准定位"
+                ToolTip = "输入秒数（85.5）或时间（01:25），回车跳转"
             };
             Theme.StyleDarkTextBox(_jumpBox);
             InputMethod.SetIsInputMethodEnabled(_jumpBox, false);
@@ -894,14 +886,14 @@ namespace ScreenboxLite.Ui
             _jumpGoBtn = Theme.MakeButton("跳转", 44, 26);
             _jumpGoBtn.FontSize = 11.5;
             _jumpGoBtn.Margin = new Thickness(4, 0, 0, 0);
-            _jumpGoBtn.ToolTip = "精准定位到该时间点 (Enter)";
+            _jumpGoBtn.ToolTip = "跳转到输入时间 (Enter)";
             _jumpGoBtn.Click += (s, e) => JumpToInput(false);
             jumpRow.Children.Add(_jumpGoBtn);
 
             _jumpShotBtn = Theme.MakeFlexButton("截全帧", 26, 8, true);
             _jumpShotBtn.FontSize = 11.5;
             _jumpShotBtn.Margin = new Thickness(4, 0, 0, 0);
-            _jumpShotBtn.ToolTip = "精准定位到该时间点并直接保存整帧原画截图";
+            _jumpShotBtn.ToolTip = "跳转到输入时间并保存整帧";
             _jumpShotBtn.Click += (s, e) => JumpToInput(true);
             jumpRow.Children.Add(_jumpShotBtn);
 
@@ -926,7 +918,7 @@ namespace ScreenboxLite.Ui
                 Width = 68,
                 Height = 32,
                 VerticalContentAlignment = VerticalAlignment.Center,
-                ToolTip = "切换播放倍速"
+                ToolTip = "播放倍速"
             };
             Theme.StyleDarkComboBox(_speedCombo);
             foreach (double sp in Speeds) _speedCombo.Items.Add(sp.ToString("0.##") + "x");
@@ -952,14 +944,14 @@ namespace ScreenboxLite.Ui
             lockContent.Children.Add(_volumeLockIcon);
             lockContent.Children.Add(_volumeLockText);
             _volumeLockBtn = Theme.MakeFlexButton(lockContent, 28, 8, false);
-            _volumeLockBtn.ToolTip = "彻底锁定音量为 0（默认开启防打扰；点击解锁后可从 0% 重新调节音量）";
+            _volumeLockBtn.ToolTip = "锁定音量为 0，点击解锁";
             _volumeLockBtn.Click += (s, e) => ToggleVolumeLock();
             audioRow.Children.Add(_volumeLockBtn);
 
             _muteIconPath = Theme.MakeIcon(Theme.GeoVolumeMute, Theme.TextDim, 13);
             _muteBtn = Theme.MakeCapsuleButton(_muteIconPath, 28, 28);
             _muteBtn.Margin = new Thickness(3, 0, 0, 0);
-            _muteBtn.ToolTip = "静音 / 取消静音 (快捷键 M)";
+            _muteBtn.ToolTip = "静音 (M)";
             _muteBtn.Click += (s, e) => ToggleMute();
             audioRow.Children.Add(_muteBtn);
 
@@ -972,7 +964,7 @@ namespace ScreenboxLite.Ui
                 Cursor = Cursors.Hand,
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(4, 0, 4, 0),
-                ToolTip = "单击或拖动调节音量（需先点击左侧「锁0」解锁）"
+                ToolTip = "调节音量"
             };
             _volumeTrackBg = new Border
             {
@@ -1033,7 +1025,7 @@ namespace ScreenboxLite.Ui
             fsContent.Children.Add(_fsBtnText);
             _fsBtn = Theme.MakeFlexButton(fsContent, 32, 10, false);
             _fsBtn.Margin = new Thickness(8, 0, 0, 0);
-            _fsBtn.ToolTip = "全屏 / 窗口切换 (快捷键 F / F11，或双击视频画面)";
+            _fsBtn.ToolTip = "全屏切换 (F / F11)";
             _fsBtn.Click += (s, e) => ToggleFullscreen();
             _bottomRightPanel.Children.Add(_fsBtn);
 
