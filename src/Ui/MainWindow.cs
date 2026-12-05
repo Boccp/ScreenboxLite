@@ -386,19 +386,6 @@ namespace ScreenboxLite.Ui
             shotLeft.Children.Add(restoreCropBtn);
             shotInner.Children.Add(shotLeft);
 
-            var shotTip = new TextBlock
-            {
-                Text = "拖拽或双点定框  ·  ~ 保存  ·  滚轮换帧  ·  右键上一步",
-                Foreground = Theme.Frozen(Color.FromRgb(186, 224, 238)),
-                FontSize = 11.5,
-                TextTrimming = TextTrimming.CharacterEllipsis,
-                VerticalAlignment = VerticalAlignment.Center,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                Margin = new Thickness(12, 0, 12, 0)
-            };
-            Grid.SetColumn(shotTip, 1);
-            shotInner.Children.Add(shotTip);
-
             var folderBtns = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
             _saveFolderPill = new Border
             {
@@ -451,11 +438,11 @@ namespace ScreenboxLite.Ui
             _topScreenshotBar.Children.Add(shotInner);
             container.Children.Add(_topScreenshotBar);
 
-            // ---- 3) 居中悬浮轻提示（不遮挡左右两侧按钮） ----
+            // ---- 3) 居中悬浮轻提示（中性暗色微边框，不与主操作争抢视觉焦点） ----
             _toastBorder = new Border
             {
-                Background = Theme.Frozen(Color.FromArgb(242, 14, 38, 52)),
-                BorderBrush = Theme.AccentBtnBorder,
+                Background = Theme.Frozen(Color.FromArgb(244, 18, 23, 32)),
+                BorderBrush = Theme.PopupBorder,
                 BorderThickness = new Thickness(1),
                 CornerRadius = new CornerRadius(6),
                 Padding = new Thickness(14, 5, 14, 5),
@@ -514,107 +501,45 @@ namespace ScreenboxLite.Ui
             _videoHost = new VideoHost { Visibility = Visibility.Hidden };
             _stage.Children.Add(_videoHost);
 
-            // 空状态引导卡片：清晰展示核心找帧与截图按键
+            // 空状态：去除落地页式发光圆形徽章与六宫格卡片，仅保留轻量直接的操作入口
             _emptyCard = new Border
             {
-                MaxWidth = 620,
-                Background = Theme.Frozen(Color.FromRgb(16, 20, 28)),
-                BorderBrush = Theme.CapsuleBorder,
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(10),
-                Padding = new Thickness(34, 26, 34, 26),
+                Padding = new Thickness(24),
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center
             };
             var emptyStack = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center };
 
-            var emblem = new Border
-            {
-                Width = 46,
-                Height = 46,
-                CornerRadius = new CornerRadius(23),
-                Background = Theme.AccentBtnBg,
-                BorderBrush = Theme.AccentBtnBorder,
-                BorderThickness = new Thickness(1),
-                HorizontalAlignment = HorizontalAlignment.Center,
-                Margin = new Thickness(0, 0, 0, 12),
-                Child = Theme.MakeIcon(Theme.GeoCrop, Theme.Accent, 20)
-            };
-            emptyStack.Children.Add(emblem);
-
             emptyStack.Children.Add(new TextBlock
             {
                 Text = "拖入视频文件开始播放",
-                FontSize = 16.5,
+                FontSize = 15,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = Theme.TextMain,
-                Margin = new Thickness(0, 0, 0, 18),
+                Margin = new Thickness(0, 0, 0, 14),
                 HorizontalAlignment = HorizontalAlignment.Center
             });
 
-            var keyGrid = new Grid { Margin = new Thickness(0, 0, 0, 20) };
-            keyGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            keyGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            for (int r = 0; r < 3; r++) keyGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-
-            AddShortcutHint(keyGrid, 0, 0, "~", "进入截图 / 保存");
-            AddShortcutHint(keyGrid, 0, 1, "滚轮 / , .", "上一帧 / 下一帧");
-            AddShortcutHint(keyGrid, 1, 0, "按住 A / D", "5 倍速快退 / 快进");
-            AddShortcutHint(keyGrid, 1, 1, "1 / 2 / 3", "进 5s / 20s / 60s (E 后退)");
-            AddShortcutHint(keyGrid, 2, 0, "Tab / R", "水平镜像 / 上次选框");
-            AddShortcutHint(keyGrid, 2, 1, "右键 / Esc", "撤销选框 / 退出截图");
-            emptyStack.Children.Add(keyGrid);
-
-            var emptyOpen = Theme.MakeFlexButton(Theme.IconLabel(Theme.GeoFolder, "打开视频 (Ctrl+O)", Theme.Accent, 14, 13), 38, 22, true);
+            var emptyOpen = Theme.MakeFlexButton(Theme.IconLabel(Theme.GeoFolder, "打开视频", Theme.TextMain, 13.5, 12.5), 34, 18, false);
             emptyOpen.HorizontalAlignment = HorizontalAlignment.Center;
+            emptyOpen.ToolTip = "打开视频文件 (Ctrl+O)";
             emptyOpen.Click += (s, e) => OpenFilePicker();
             emptyStack.Children.Add(emptyOpen);
+
+            emptyStack.Children.Add(new TextBlock
+            {
+                Text = "Ctrl+O 打开  ·  滚轮逐帧  ·  ~ 框选截图  ·  Tab 水平镜像",
+                FontSize = 11.5,
+                Foreground = Theme.TextFaint,
+                Margin = new Thickness(0, 14, 0, 0),
+                HorizontalAlignment = HorizontalAlignment.Center
+            });
 
             _emptyCard.Child = emptyStack;
             _stage.Children.Add(_emptyCard);
 
             _stage.Children.Add(BuildScreenshotOverlay());
             return _stage;
-        }
-
-        private static void AddShortcutHint(Grid g, int row, int col, string keyText, string descText)
-        {
-            var item = new StackPanel
-            {
-                Orientation = Orientation.Horizontal,
-                Margin = new Thickness(col == 0 ? 0 : 10, 4, 6, 4),
-                VerticalAlignment = VerticalAlignment.Center
-            };
-            var kbd = new Border
-            {
-                Background = Theme.CapsuleBg,
-                BorderBrush = Theme.ButtonBorder,
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(4),
-                Padding = new Thickness(6, 2, 6, 2),
-                MinWidth = 68
-            };
-            kbd.Child = new TextBlock
-            {
-                Text = keyText,
-                FontFamily = Theme.Mono,
-                FontSize = 11,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = Theme.Accent,
-                HorizontalAlignment = HorizontalAlignment.Center
-            };
-            item.Children.Add(kbd);
-            item.Children.Add(new TextBlock
-            {
-                Text = descText,
-                FontSize = 11.5,
-                Foreground = Theme.TextDim,
-                Margin = new Thickness(8, 0, 0, 0),
-                VerticalAlignment = VerticalAlignment.Center
-            });
-            Grid.SetRow(item, row);
-            Grid.SetColumn(item, col);
-            g.Children.Add(item);
         }
 
         private UIElement BuildScreenshotOverlay()
@@ -656,15 +581,15 @@ namespace ScreenboxLite.Ui
             _reticle.Children.Add(new Line { X1 = 0, Y1 = 13, X2 = 26, Y2 = 13, Stroke = Theme.Reticle, StrokeThickness = 1.2 });
             _overlayCanvas.Children.Add(_reticle);
 
-            // 像素放大镜：直接放大冻结帧的真实像素（最近邻），并显示该像素的颜色值
+            // 像素放大镜：同心圆角（外 R=8, Padding=4 -> 内 R=4）+ 中性微边框
             _magnifier = new Border
             {
-                Width = 160,
-                Padding = new Thickness(7),
+                Width = 152,
+                Padding = new Thickness(4),
                 Background = Theme.PopupBg,
-                BorderBrush = Theme.Accent,
-                BorderThickness = new Thickness(1.5),
-                CornerRadius = new CornerRadius(7)
+                BorderBrush = Theme.PopupBorder,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(8)
             };
             var magStack = new StackPanel();
             var magGrid = new Grid { Width = 142, Height = 142, ClipToBounds = true, Background = Brushes.Black };
@@ -672,14 +597,14 @@ namespace ScreenboxLite.Ui
             _magnifierView = new Rectangle { Width = 142, Height = 142, Fill = _magnifierBrush };
             RenderOptions.SetBitmapScalingMode(_magnifierView, BitmapScalingMode.NearestNeighbor);
             magGrid.Children.Add(_magnifierView);
-            var crossBrush = Theme.Frozen(Color.FromArgb(170, 0, 229, 255));
+            var crossBrush = Theme.Frozen(Color.FromArgb(150, 56, 189, 248));
             magGrid.Children.Add(new Line { X1 = 71, Y1 = 0, X2 = 71, Y2 = 142, Stroke = crossBrush, StrokeThickness = 1 });
             magGrid.Children.Add(new Line { X1 = 0, Y1 = 71, X2 = 142, Y2 = 71, Stroke = crossBrush, StrokeThickness = 1 });
             magGrid.Children.Add(new Rectangle { Width = 10, Height = 10, Stroke = Theme.Reticle, StrokeThickness = 1.5, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center });
-            magStack.Children.Add(new Border { BorderBrush = Theme.Frozen(Color.FromArgb(90, 255, 255, 255)), BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(3), Child = magGrid });
-            _magnifierCoord = new TextBlock { Text = "X: 0, Y: 0", FontFamily = Theme.Mono, FontSize = 11.5, Foreground = Theme.TextMain, Margin = new Thickness(0, 6, 0, 3) };
+            magStack.Children.Add(new Border { BorderBrush = Theme.Frozen(Color.FromArgb(40, 255, 255, 255)), BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(4), Child = magGrid });
+            _magnifierCoord = new TextBlock { Text = "X: 0, Y: 0", FontFamily = Theme.Mono, FontSize = 11.5, Foreground = Theme.TextDim, Margin = new Thickness(2, 6, 2, 2) };
             magStack.Children.Add(_magnifierCoord);
-            var colorRow = new StackPanel { Orientation = Orientation.Horizontal };
+            var colorRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(2, 0, 2, 2) };
             _magnifierSwatch = new Border { Width = 14, Height = 14, Background = _magnifierSwatchBrush, BorderBrush = Brushes.White, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(2), Margin = new Thickness(0, 0, 6, 0) };
             _magnifierColor = new TextBlock { Text = "#000000", FontFamily = Theme.Mono, FontSize = 11.5, Foreground = Brushes.White, VerticalAlignment = VerticalAlignment.Center };
             colorRow.Children.Add(_magnifierSwatch);
@@ -1145,15 +1070,15 @@ namespace ScreenboxLite.Ui
 
         private void BuildPopups()
         {
-            // 时间轴悬停缩略图：用 Popup（独立顶层窗口），可以盖在原生视频窗口之上
+            // 时间轴悬停缩略图：同心圆角（外 R=8, Padding=4 -> 内 R=4）+ 中性微边框
             var hoverBorder = new Border
             {
-                Width = 198,
-                Padding = new Thickness(6),
+                Width = 194,
+                Padding = new Thickness(4),
                 Background = Theme.PopupBg,
-                BorderBrush = Theme.Accent,
-                BorderThickness = new Thickness(1.2),
-                CornerRadius = new CornerRadius(7)
+                BorderBrush = Theme.PopupBorder,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(8)
             };
             var hs = new StackPanel();
             var imgBorder = new Border
@@ -1161,7 +1086,7 @@ namespace ScreenboxLite.Ui
                 Width = 184,
                 Height = 104,
                 Background = Brushes.Black,
-                BorderBrush = Theme.Frozen(Color.FromArgb(70, 255, 255, 255)),
+                BorderBrush = Theme.Frozen(Color.FromArgb(35, 255, 255, 255)),
                 BorderThickness = new Thickness(1),
                 CornerRadius = new CornerRadius(4),
                 ClipToBounds = true
@@ -1173,11 +1098,11 @@ namespace ScreenboxLite.Ui
             _hoverTimeText = new TextBlock
             {
                 FontFamily = Theme.Mono,
-                FontSize = 12,
-                FontWeight = FontWeights.Bold,
-                Foreground = Theme.Accent,
+                FontSize = 11.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = Theme.TextMain,
                 HorizontalAlignment = HorizontalAlignment.Center,
-                Margin = new Thickness(0, 5, 0, 0)
+                Margin = new Thickness(0, 4, 0, 1)
             };
             hs.Children.Add(_hoverTimeText);
             hoverBorder.Child = hs;

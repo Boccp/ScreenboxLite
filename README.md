@@ -98,7 +98,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\RepoSync.ps1 push -O
 ```text
 ScreenboxLite/
 ├── build.ps1                  # 编译主程序与安装包（-Test 执行自检）
-├── version.txt                # 版本号 (2.0.8)
+├── version.txt                # 版本号 (2.0.9)
 ├── tools/
 │   ├── fetch-libmpv.ps1       # 下载并按 SHA256 校验 libmpv-2.dll
 │   └── RepoSync.ps1           # Git 同步、Release 上传与本机部署脚本

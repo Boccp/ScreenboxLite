@@ -17,22 +17,23 @@ namespace ScreenboxLite.Ui
         // ---- 核心表面层级 ----
         public static readonly Brush WindowBg = Frozen(Color.FromRgb(10, 12, 16));
         public static readonly Brush StageBg = Frozen(Color.FromRgb(8, 10, 14));
-        public static readonly Brush TopBarBg = Frozen(Color.FromRgb(19, 24, 32));
-        public static readonly Brush BottomBarBg = Frozen(Color.FromRgb(18, 22, 30));
-        public static readonly Brush ShotBarBg = Frozen(Color.FromRgb(14, 34, 44));
-        public static readonly Brush ShotBarBorder = Frozen(Color.FromRgb(0, 172, 204));
-        public static readonly Brush CapsuleBg = Frozen(Color.FromRgb(26, 32, 43));
-        public static readonly Brush CapsuleBorder = Frozen(Color.FromRgb(42, 52, 68));
-        public static readonly Brush InputBg = Frozen(Color.FromRgb(13, 17, 24));
-        public static readonly Brush Divider = Frozen(Color.FromRgb(38, 47, 62));
+        public static readonly Brush TopBarBg = Frozen(Color.FromRgb(17, 21, 28));
+        public static readonly Brush BottomBarBg = Frozen(Color.FromRgb(16, 20, 27));
+        public static readonly Brush ShotBarBg = Frozen(Color.FromRgb(17, 26, 36));
+        public static readonly Brush ShotBarBorder = Frozen(Color.FromArgb(110, 56, 189, 248));
+        public static readonly Brush CapsuleBg = Frozen(Color.FromRgb(24, 30, 40));
+        public static readonly Brush CapsuleBorder = Frozen(Color.FromRgb(40, 49, 64));
+        public static readonly Brush InputBg = Frozen(Color.FromRgb(12, 16, 23));
+        public static readonly Brush Divider = Frozen(Color.FromRgb(35, 43, 57));
+        public static readonly Brush PopupBorder = Frozen(Color.FromArgb(38, 255, 255, 255));
 
-        // ---- 强调色与语义状态色 ----
-        public static readonly Brush Accent = Frozen(Color.FromRgb(0, 216, 246));
-        public static readonly Brush AccentFill = Frozen(Color.FromRgb(0, 198, 235));
-        public static readonly Brush AccentBtnBg = Frozen(Color.FromRgb(15, 56, 70));
-        public static readonly Brush AccentBtnBorder = Frozen(Color.FromRgb(0, 176, 208));
-        public static readonly Brush ActiveBadgeBg = Frozen(Color.FromRgb(0, 184, 217));
-        public static readonly Brush ActiveBadgeFg = Frozen(Color.FromRgb(8, 18, 24));
+        // ---- 强调色与语义状态色（克制低眩光天青色，仅用于激活态与主进度） ----
+        public static readonly Brush Accent = Frozen(Color.FromRgb(56, 189, 248));
+        public static readonly Brush AccentFill = Frozen(Color.FromRgb(14, 165, 233));
+        public static readonly Brush AccentBtnBg = Frozen(Color.FromRgb(17, 44, 64));
+        public static readonly Brush AccentBtnBorder = Frozen(Color.FromArgb(145, 56, 189, 248));
+        public static readonly Brush ActiveBadgeBg = Frozen(Color.FromRgb(56, 189, 248));
+        public static readonly Brush ActiveBadgeFg = Frozen(Color.FromRgb(9, 15, 22));
 
         public static readonly Brush Track = Frozen(Color.FromRgb(45, 55, 72));
         public static readonly Brush TextMain = Frozen(Color.FromRgb(241, 245, 249));
@@ -463,9 +464,9 @@ namespace ScreenboxLite.Ui
 
                 var popBorder = new FrameworkElementFactory(typeof(Border));
                 popBorder.SetValue(Border.BackgroundProperty, PopupBg);
-                popBorder.SetValue(Border.BorderBrushProperty, AccentBtnBorder);
+                popBorder.SetValue(Border.BorderBrushProperty, PopupBorder);
                 popBorder.SetValue(Border.BorderThicknessProperty, new Thickness(1));
-                popBorder.SetValue(Border.CornerRadiusProperty, new CornerRadius(6));
+                popBorder.SetValue(Border.CornerRadiusProperty, new CornerRadius(8));
                 popBorder.SetValue(Border.PaddingProperty, new Thickness(4));
                 popBorder.SetValue(FrameworkElement.MinWidthProperty, 74.0);
 

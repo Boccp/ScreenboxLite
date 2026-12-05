@@ -48,7 +48,7 @@ namespace ScreenboxSetup
         };
 
         public const string AppId = "ScreenboxLite";
-        public const string AppDisplayName = "Screenbox (截图增强版)";
+        public const string AppDisplayName = "Screenbox";
         public static readonly string AppVersion = Assembly.GetExecutingAssembly().GetName().Version.ToString(3);
         public const string ProgId = "ScreenboxLite.Video";
 
@@ -229,12 +229,14 @@ namespace ScreenboxSetup
                 File.Copy(selfExe, uninstallExe, true);
             }
 
-            // 1. Desktop shortcut
+            // 1. Desktop shortcut（清理历史异名快捷方式，统一为 Screenbox.lnk）
             if (desktopShortcut)
             {
                 string desktopDir = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+                string legacyLnk = Path.Combine(desktopDir, "Screenbox (截图增强版).lnk");
+                try { if (File.Exists(legacyLnk)) File.Delete(legacyLnk); } catch { }
                 CreateShortcut(
-                    Path.Combine(desktopDir, "Screenbox (截图增强版).lnk"),
+                    Path.Combine(desktopDir, "Screenbox.lnk"),
                     targetExe,
                     installDir,
                     "Screenbox 视频播放与逐帧截图工具");
@@ -246,8 +248,10 @@ namespace ScreenboxSetup
                 string programsDir = Environment.GetFolderPath(Environment.SpecialFolder.Programs);
                 string folderDir = Path.Combine(programsDir, "Screenbox");
                 Directory.CreateDirectory(folderDir);
+                string legacyStartLnk = Path.Combine(folderDir, "Screenbox (截图增强版).lnk");
+                try { if (File.Exists(legacyStartLnk)) File.Delete(legacyStartLnk); } catch { }
                 CreateShortcut(
-                    Path.Combine(folderDir, "Screenbox (截图增强版).lnk"),
+                    Path.Combine(folderDir, "Screenbox.lnk"),
                     targetExe,
                     installDir,
                     "Screenbox 视频播放与逐帧截图工具");
@@ -255,7 +259,7 @@ namespace ScreenboxSetup
                     Path.Combine(folderDir, "卸载 Screenbox.lnk"),
                     uninstallExe,
                     installDir,
-                    "卸载 Screenbox (截图增强版)");
+                    "卸载 Screenbox");
             }
 
             // 3. Register ProgID and Applications entry in HKCU\Software\Classes
@@ -411,7 +415,7 @@ namespace ScreenboxSetup
             if (!silent)
             {
                 MessageBoxResult res = MessageBox.Show(
-                    "确定要卸载「Screenbox (截图增强版)」并移除桌面快捷方式与右键菜单关联吗？\n（您已保存的视频截图不会被删除）",
+                    "确定要卸载 Screenbox 并移除快捷方式与文件关联吗？\n已保存的视频截图不会被删除。",
                     "卸载 Screenbox",
                     MessageBoxButton.YesNo,
                     MessageBoxImage.Question);
@@ -457,8 +461,11 @@ namespace ScreenboxSetup
             // Remove shortcuts
             try
             {
-                string desktopLnk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "Screenbox (截图增强版).lnk");
+                string desktopDir = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+                string desktopLnk = Path.Combine(desktopDir, "Screenbox.lnk");
+                string legacyDesktopLnk = Path.Combine(desktopDir, "Screenbox (截图增强版).lnk");
                 if (File.Exists(desktopLnk)) File.Delete(desktopLnk);
+                if (File.Exists(legacyDesktopLnk)) File.Delete(legacyDesktopLnk);
 
                 string startMenuFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "Screenbox");
                 if (Directory.Exists(startMenuFolder)) Directory.Delete(startMenuFolder, true);
@@ -518,7 +525,7 @@ namespace ScreenboxSetup
 
             if (!silent)
             {
-                MessageBox.Show("Screenbox (截图增强版) 已成功卸载。", "卸载完成", MessageBoxButton.OK, MessageBoxImage.Information);
+                MessageBox.Show("Screenbox 已卸载。", "卸载完成", MessageBoxButton.OK, MessageBoxImage.Information);
             }
         }
     }
@@ -550,8 +557,10 @@ namespace ScreenboxSetup
             Height = 468;
             ResizeMode = ResizeMode.NoResize;
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
-            Background = new SolidColorBrush(Color.FromRgb(22, 24, 28));
-            Foreground = Brushes.White;
+            Background = new SolidColorBrush(Color.FromRgb(16, 20, 27));
+            Foreground = new SolidColorBrush(Color.FromRgb(241, 245, 249));
+            UseLayoutRounding = true;
+            SnapsToDevicePixels = true;
 
             try
             {
@@ -586,9 +595,9 @@ namespace ScreenboxSetup
                 Text = _isUpdateMode
                     ? "更新 Screenbox v" + Program.AppVersion
                     : "安装 Screenbox v" + Program.AppVersion,
-                FontSize = 19,
+                FontSize = 17.5,
                 FontWeight = FontWeights.SemiBold,
-                Foreground = new SolidColorBrush(Color.FromRgb(0, 229, 255))
+                Foreground = new SolidColorBrush(Color.FromRgb(241, 245, 249))
             });
             Grid.SetRow(headerPanel, 0);
             root.Children.Add(headerPanel);
@@ -616,26 +625,18 @@ namespace ScreenboxSetup
                 Height = 32,
                 VerticalContentAlignment = VerticalAlignment.Center,
                 Padding = new Thickness(8, 0, 8, 0),
-                Background = new SolidColorBrush(Color.FromRgb(34, 38, 44)),
-                Foreground = Brushes.White,
-                BorderBrush = new SolidColorBrush(_isUpdateMode ? Color.FromRgb(0, 200, 150) : Color.FromRgb(70, 78, 90)),
+                Background = new SolidColorBrush(Color.FromRgb(12, 16, 23)),
+                Foreground = new SolidColorBrush(Color.FromRgb(241, 245, 249)),
+                CaretBrush = new SolidColorBrush(Color.FromRgb(56, 189, 248)),
+                BorderBrush = new SolidColorBrush(_isUpdateMode ? Color.FromRgb(45, 160, 125) : Color.FromRgb(52, 65, 84)),
                 BorderThickness = new Thickness(1)
             };
             _installPathBox.TextChanged += (_, __) => UpdatePathModeFeedback();
             Grid.SetColumn(_installPathBox, 0);
             pathGrid.Children.Add(_installPathBox);
 
-            var browseBtn = new Button
-            {
-                Content = "浏览...",
-                Width = 76,
-                Height = 32,
-                Margin = new Thickness(8, 0, 0, 0),
-                Background = new SolidColorBrush(Color.FromRgb(48, 54, 62)),
-                Foreground = Brushes.White,
-                BorderBrush = new SolidColorBrush(Color.FromRgb(85, 95, 108)),
-                Cursor = Cursors.Hand
-            };
+            var browseBtn = CreateDarkButton("浏览...", 76, 32, false);
+            browseBtn.Margin = new Thickness(8, 0, 0, 0);
             browseBtn.Click += (_, __) =>
             {
                 using (var dlg = new Forms.FolderBrowserDialog())
@@ -716,47 +717,19 @@ namespace ScreenboxSetup
             footerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             footerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            var uninstBtn = new Button
-            {
-                Content = "卸载已有版本",
-                Width = 110,
-                Height = 38,
-                Background = new SolidColorBrush(Color.FromRgb(45, 48, 54)),
-                Foreground = new SolidColorBrush(Color.FromRgb(210, 210, 210)),
-                BorderBrush = new SolidColorBrush(Color.FromRgb(75, 80, 90)),
-                Cursor = Cursors.Hand
-            };
+            var uninstBtn = CreateDarkButton("卸载已有版本", 110, 36, false);
+            uninstBtn.Foreground = new SolidColorBrush(Color.FromRgb(185, 195, 210));
             uninstBtn.Click += (_, __) => Program.RunUninstaller(silent: false);
             Grid.SetColumn(uninstBtn, 0);
             footerGrid.Children.Add(uninstBtn);
 
             var rightBtnStack = new StackPanel { Orientation = Orientation.Horizontal };
-            var cancelBtn = new Button
-            {
-                Content = "取消",
-                Width = 88,
-                Height = 38,
-                Margin = new Thickness(0, 0, 10, 0),
-                Background = new SolidColorBrush(Color.FromRgb(45, 48, 54)),
-                Foreground = Brushes.White,
-                BorderBrush = new SolidColorBrush(Color.FromRgb(75, 80, 90)),
-                Cursor = Cursors.Hand
-            };
+            var cancelBtn = CreateDarkButton("取消", 86, 36, false);
+            cancelBtn.Margin = new Thickness(0, 0, 10, 0);
             cancelBtn.Click += (_, __) => Close();
             rightBtnStack.Children.Add(cancelBtn);
 
-            _installBtn = new Button
-            {
-                Content = _isUpdateMode ? "更新" : "安装",
-                Width = 136,
-                Height = 38,
-                FontWeight = FontWeights.Bold,
-                FontSize = 14,
-                Background = new SolidColorBrush(Color.FromRgb(0, 195, 225)),
-                Foreground = new SolidColorBrush(Color.FromRgb(12, 16, 20)),
-                BorderBrush = new SolidColorBrush(Color.FromRgb(0, 229, 255)),
-                Cursor = Cursors.Hand
-            };
+            _installBtn = CreateDarkButton(_isUpdateMode ? "更新" : "安装", 128, 36, true);
             _installBtn.Click += InstallBtn_OnClick;
             rightBtnStack.Children.Add(_installBtn);
 
@@ -791,20 +764,95 @@ namespace ScreenboxSetup
             }
         }
 
+        private static ControlTemplate _setupBtnTpl;
+        private static ControlTemplate _setupChkTpl;
+
+        private static Button CreateDarkButton(string text, double width, double height, bool primary)
+        {
+            if (_setupBtnTpl == null)
+            {
+                const string btnXaml =
+                    "<ControlTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' " +
+                    "                 xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml' TargetType='Button'>" +
+                    "  <Grid>" +
+                    "    <Border x:Name='bd' Background='{TemplateBinding Background}' BorderBrush='{TemplateBinding BorderBrush}' " +
+                    "            BorderThickness='{TemplateBinding BorderThickness}' CornerRadius='5' SnapsToDevicePixels='True'/>" +
+                    "    <Border x:Name='hl' Background='Transparent' CornerRadius='5' IsHitTestVisible='False'/>" +
+                    "    <ContentPresenter HorizontalAlignment='Center' VerticalAlignment='Center' RecognizesAccessKey='False'/>" +
+                    "  </Grid>" +
+                    "  <ControlTemplate.Triggers>" +
+                    "    <Trigger Property='IsMouseOver' Value='True'>" +
+                    "      <Setter TargetName='hl' Property='Background' Value='#1EFFFFFF'/>" +
+                    "    </Trigger>" +
+                    "    <Trigger Property='IsPressed' Value='True'>" +
+                    "      <Setter TargetName='hl' Property='Background' Value='#28000000'/>" +
+                    "    </Trigger>" +
+                    "    <Trigger Property='IsEnabled' Value='False'>" +
+                    "      <Setter TargetName='bd' Property='Opacity' Value='0.45'/>" +
+                    "    </Trigger>" +
+                    "  </ControlTemplate.Triggers>" +
+                    "</ControlTemplate>";
+                _setupBtnTpl = (ControlTemplate)System.Windows.Markup.XamlReader.Parse(btnXaml);
+                _setupBtnTpl.Seal();
+            }
+
+            return new Button
+            {
+                Content = text,
+                Width = width,
+                Height = height,
+                FontSize = primary ? 13.5 : 12.5,
+                FontWeight = primary ? FontWeights.SemiBold : FontWeights.Normal,
+                Background = new SolidColorBrush(primary ? Color.FromRgb(14, 165, 233) : Color.FromRgb(32, 39, 51)),
+                Foreground = new SolidColorBrush(primary ? Color.FromRgb(8, 14, 20) : Color.FromRgb(236, 240, 246)),
+                BorderBrush = new SolidColorBrush(primary ? Color.FromRgb(56, 189, 248) : Color.FromRgb(54, 66, 86)),
+                BorderThickness = new Thickness(1),
+                Cursor = Cursors.Hand,
+                Template = _setupBtnTpl
+            };
+        }
+
         private static CheckBox CreateOptionCheckBox(string label, bool isChecked)
         {
+            if (_setupChkTpl == null)
+            {
+                const string chkXaml =
+                    "<ControlTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' " +
+                    "                 xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml' TargetType='CheckBox'>" +
+                    "  <StackPanel Orientation='Horizontal' Background='Transparent'>" +
+                    "    <Border x:Name='box' Width='16' Height='16' CornerRadius='3.5' Background='#10151E' BorderBrush='#46566E' BorderThickness='1' VerticalAlignment='Center'>" +
+                    "      <Path x:Name='mark' Data='M 2.5,7.5 L 6,11 L 12.5,4' Stroke='#091018' StrokeThickness='2' Visibility='Collapsed'/>" +
+                    "    </Border>" +
+                    "    <ContentPresenter Margin='9,0,0,0' VerticalAlignment='Center' RecognizesAccessKey='False'/>" +
+                    "  </StackPanel>" +
+                    "  <ControlTemplate.Triggers>" +
+                    "    <Trigger Property='IsMouseOver' Value='True'>" +
+                    "      <Setter TargetName='box' Property='BorderBrush' Value='#7890B2'/>" +
+                    "    </Trigger>" +
+                    "    <Trigger Property='IsChecked' Value='True'>" +
+                    "      <Setter TargetName='box' Property='Background' Value='#38BDF8'/>" +
+                    "      <Setter TargetName='box' Property='BorderBrush' Value='#38BDF8'/>" +
+                    "      <Setter TargetName='mark' Property='Visibility' Value='Visible'/>" +
+                    "    </Trigger>" +
+                    "  </ControlTemplate.Triggers>" +
+                    "</ControlTemplate>";
+                _setupChkTpl = (ControlTemplate)System.Windows.Markup.XamlReader.Parse(chkXaml);
+                _setupChkTpl.Seal();
+            }
+
             return new CheckBox
             {
                 Content = new TextBlock
                 {
                     Text = label,
-                    Foreground = new SolidColorBrush(Color.FromRgb(230, 235, 240)),
-                    FontSize = 13
+                    Foreground = new SolidColorBrush(Color.FromRgb(226, 232, 240)),
+                    FontSize = 12.8
                 },
                 IsChecked = isChecked,
                 Margin = new Thickness(0, 4, 0, 4),
                 VerticalContentAlignment = VerticalAlignment.Center,
-                Cursor = Cursors.Hand
+                Cursor = Cursors.Hand,
+                Template = _setupChkTpl
             };
         }
 

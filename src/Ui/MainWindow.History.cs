@@ -138,27 +138,27 @@ namespace ScreenboxLite.Ui
                 Width = 1140,
                 Height = 600,
                 Background = Theme.PopupBg,
-                BorderBrush = Theme.AccentBtnBorder,
-                BorderThickness = new Thickness(1.2),
+                BorderBrush = Theme.PopupBorder,
+                BorderThickness = new Thickness(1),
                 CornerRadius = new CornerRadius(10),
-                Padding = new Thickness(18, 14, 18, 16)
+                Padding = new Thickness(14, 12, 14, 14)
             };
 
             var layout = new Grid();
             layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             layout.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
 
-            // 顶部标题栏
-            var header = new Grid { Margin = new Thickness(2, 0, 2, 12) };
+            // 顶部标题栏（统一名称「历史截图」，去除混用分隔符与「收起队列」异名）
+            var header = new Grid { Margin = new Thickness(2, 0, 2, 10) };
             header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             var titleStack = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            titleStack.Children.Add(Theme.MakeIcon(Theme.GeoGallery, Theme.Accent, 15));
+            titleStack.Children.Add(Theme.MakeIcon(Theme.GeoGallery, Theme.TextDim, 14));
             titleStack.Children.Add(new TextBlock
             {
-                Text = "历史截图队列",
-                FontSize = 15,
+                Text = "历史截图",
+                FontSize = 14,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = Theme.TextMain,
                 Margin = new Thickness(8, 0, 0, 0),
@@ -166,10 +166,10 @@ namespace ScreenboxLite.Ui
             });
             _historyHeaderSummary = new TextBlock
             {
-                Text = "（本次会话共 0 张）",
+                Text = "0 张",
                 FontSize = 12,
                 Foreground = Theme.TextDim,
-                Margin = new Thickness(10, 1, 12, 0),
+                Margin = new Thickness(12, 1, 12, 0),
                 TextTrimming = TextTrimming.CharacterEllipsis,
                 VerticalAlignment = VerticalAlignment.Center
             };
@@ -177,12 +177,13 @@ namespace ScreenboxLite.Ui
             header.Children.Add(titleStack);
 
             var headerBtns = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            var openDirBtn = Theme.MakeFlexButton(Theme.IconLabel(Theme.GeoFolder, "打开保存目录", Theme.TextDim, 12.5, 12), 30, 11, false);
+            var openDirBtn = Theme.MakeFlexButton(Theme.IconLabel(Theme.GeoFolder, "打开保存目录", Theme.TextDim, 12.5, 12), 28, 10, false);
             openDirBtn.Click += (s, e) => OpenSaveFolder();
             headerBtns.Children.Add(openDirBtn);
 
-            var closeBtn = Theme.MakeFlexButton(Theme.IconLabel(Theme.GeoClose, "收起队列 (Esc)", Theme.TextDim, 11, 12), 30, 11, false);
+            var closeBtn = Theme.MakeFlexButton(Theme.IconLabel(Theme.GeoClose, "关闭", Theme.TextDim, 10.5, 12), 28, 10, false);
             closeBtn.Margin = new Thickness(8, 0, 0, 0);
+            closeBtn.ToolTip = "关闭 (Esc)";
             closeBtn.Click += (s, e) => CloseHistoryPopup();
             headerBtns.Children.Add(closeBtn);
             Grid.SetColumn(headerBtns, 1);
@@ -191,14 +192,14 @@ namespace ScreenboxLite.Ui
             Grid.SetRow(header, 0);
             layout.Children.Add(header);
 
-            // 主体内容区（按页加载的大尺寸卡片网格 + 空状态提示）
+            // 主体内容区（同心圆角：外 R=10, Padding=14 -> 内容器 R=6）
             var bodyGrid = new Grid();
             var innerBorder = new Border
             {
                 Background = Theme.Frozen(Color.FromRgb(11, 14, 20)),
                 BorderBrush = Theme.Divider,
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(8),
+                CornerRadius = new CornerRadius(6),
                 Padding = new Thickness(8)
             };
 
@@ -499,33 +500,39 @@ namespace ScreenboxLite.Ui
             RefreshHistoryCounters();
         }
 
+        private static readonly Brush StageBorderIdle = Theme.Frozen(Color.FromArgb(32, 255, 255, 255));
+        private static readonly Brush StageBorderHover = Theme.Frozen(Color.FromArgb(88, 255, 255, 255));
+        private static readonly Brush CardHoverBg = Theme.Frozen(Color.FromRgb(30, 37, 50));
+
         private UIElement BuildHistoryCard(ShotHistoryItem item)
         {
+            // 同心圆角几何：外 R=10, Padding=6 -> 内缩略图舞台 R=4 (10 - 6 = 4)
             var card = new Border
             {
                 Width = 368,
-                Height = 276,
-                Margin = new Thickness(7),
-                Padding = new Thickness(10),
-                CornerRadius = new CornerRadius(8),
-                BorderThickness = new Thickness(1)
+                Height = 272,
+                Margin = new Thickness(6),
+                Padding = new Thickness(6),
+                CornerRadius = new CornerRadius(10),
+                BorderThickness = new Thickness(1),
+                SnapsToDevicePixels = true
             };
             item.CardBorder = card;
 
             var grid = new Grid();
-            grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(198) });
+            grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(204) });
             grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
 
-            // 大尺寸高清缩略图舞台
+            // 高清缩略图舞台
             var stageBorder = new Border
             {
                 Background = Theme.Frozen(Color.FromRgb(8, 10, 15)),
-                BorderBrush = Theme.Frozen(Color.FromArgb(55, 255, 255, 255)),
+                BorderBrush = StageBorderIdle,
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(5),
+                CornerRadius = new CornerRadius(4),
                 ClipToBounds = true,
                 Cursor = Cursors.Hand,
-                ToolTip = "点击在资源管理器中定位此文件"
+                ToolTip = "在文件夹中显示"
             };
             var stageGrid = new Grid();
             var img = new Image
@@ -533,32 +540,45 @@ namespace ScreenboxLite.Ui
                 Source = EnsureItemPreview(item),
                 Stretch = Stretch.Uniform
             };
-            RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.LowQuality);
+            RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
             item.ThumbImage = img;
             stageGrid.Children.Add(img);
 
             var deletedBadge = new Border
             {
-                Background = Theme.Frozen(Color.FromArgb(238, 24, 20, 16)),
+                Background = Theme.Frozen(Color.FromArgb(236, 22, 19, 16)),
                 BorderBrush = Theme.FlipActiveBorder,
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(5),
-                Padding = new Thickness(12, 6, 12, 6),
+                CornerRadius = new CornerRadius(4),
+                Padding = new Thickness(10, 4, 10, 4),
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
                 Visibility = Visibility.Collapsed
             };
             deletedBadge.Child = new TextBlock
             {
-                Text = "已从磁盘移出（可点击右下角恢复误删）",
+                Text = "已移出",
                 Foreground = Theme.FlipActiveText,
-                FontSize = 12,
+                FontSize = 11.5,
                 FontWeight = FontWeights.SemiBold
             };
             item.DeletedBadge = deletedBadge;
             stageGrid.Children.Add(deletedBadge);
 
             stageBorder.Child = stageGrid;
+            stageBorder.MouseEnter += (s, e) =>
+            {
+                if (!item.IsDeleted)
+                {
+                    stageBorder.BorderBrush = StageBorderHover;
+                    card.Background = CardHoverBg;
+                }
+            };
+            stageBorder.MouseLeave += (s, e) =>
+            {
+                stageBorder.BorderBrush = StageBorderIdle;
+                if (!item.IsDeleted) card.Background = Theme.CapsuleBg;
+            };
             stageBorder.MouseLeftButtonUp += (s, e) =>
             {
                 if (!item.IsDeleted) RevealScreenshotFile(item.FilePath);
@@ -567,8 +587,8 @@ namespace ScreenboxLite.Ui
             Grid.SetRow(stageBorder, 0);
             grid.Children.Add(stageBorder);
 
-            // 卡片底栏：文件名 + 单点删除 / 原位恢复误删按钮
-            var footer = new Grid { Margin = new Thickness(0, 8, 0, 0), VerticalAlignment = VerticalAlignment.Center };
+            // 卡片底栏：文件名 + 单点删除 / 恢复按钮
+            var footer = new Grid { Margin = new Thickness(4, 7, 4, 2), VerticalAlignment = VerticalAlignment.Center };
             footer.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             footer.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
@@ -772,8 +792,8 @@ namespace ScreenboxLite.Ui
             if (_historyHeaderSummary != null)
             {
                 _historyHeaderSummary.Text = deleted > 0
-                    ? string.Format("{0} 张 · 已删 {1} 张  |  {2}", active, deleted, _settings.SaveFolderPath)
-                    : string.Format("{0} 张  |  {1}", active, _settings.SaveFolderPath);
+                    ? string.Format("{0} 张  ·  已删 {1} 张  ·  {2}", active, deleted, _settings.SaveFolderPath)
+                    : string.Format("{0} 张  ·  {1}", active, _settings.SaveFolderPath);
             }
             UpdateHistoryButtonUi();
         }
