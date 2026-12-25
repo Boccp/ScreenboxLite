@@ -4,7 +4,7 @@
 
 - **v1 历史痛点**：单文件 `4,946` 行，底层依赖 WPF `MediaElement`（WMP/EVR）。因 `MediaElement` 不支持精确逐帧、不支持原生 AV1、硬件层无法直接抓图，v1 被迫叠加了大量外挂 `ffmpeg.exe` 进程补丁（AV1 整片转码 H.264、3.6 秒 MJPEG 环形管道、单帧 MJPEG 抓图、双 `MediaElement` 悬浮窗），仍然存在逐帧慢、长 GOP 卡顿、AV1 二次有损编码等问题。
 - **v2 彻底重构与演进**：拆分为 `src/` 下 22 个职责单一的模块，底层直接通过 P/Invoke 嵌入 **`libmpv-2.dll`（Client API 2.6）**：
-  - **主播放器 `MpvPlayer`**：`vo=gpu-next` + `gpu-api=d3d11` + `hwdec=auto-safe` + `hwdec-extra-frames=48` + `hr-seek=yes` + `hr-seek-framedrop=yes` + `256MiB` 前后向 demuxer 缓存 + GLSL `HOOK MAIN` 零拷贝水平镜像着色器；UI 线程 100% 采用异步无锁命令与原子状态读取（`mpv_command_async` / `mpv_set_property_async` / `LiveTimePos`），彻底杜绝与 `vo_gpu_next` 宿主窗口跨线程互锁导致的「无响应」；
+  - **主播放器 `MpvPlayer`**：`vo=gpu-next` + `gpu-api=d3d11` + `hwdec=auto-safe` + `hwdec-extra-frames=16` + `hr-seek=yes` + `hr-seek-framedrop=yes` + `256MiB` 前后向 demuxer 缓存 + GLSL `HOOK MAIN` 零拷贝水平镜像着色器；UI 线程 100% 采用异步无锁命令与原子状态读取（`mpv_command_async` / `mpv_set_property_async` / `LiveTimePos`），彻底杜绝与 `vo_gpu_next` 宿主窗口跨线程互锁导致的「无响应」；
   - **缩略图器 `MpvThumbnailer`**：独立 headless 软件渲染上下文（`mpv_render_context` SW 模式），仅在鼠标悬停时间轴时按需惰性唤醒解码，平时播放与连续截图期间零后台软解开销；
   - **双缓冲抓帧与串行落盘**：独立后台抓帧线程 `mpv-shot-grab` 将 `screenshot-raw video bgr0` 写入双缓冲 `RawFrameBuffer`，通过单一可复用 `WriteableBitmap.WritePixels` 原地更新冻结帧纹理；裁剪保存与 `384px` 预览图解耦为独立字节数组（不通过 `CroppedBitmap` 链持有全尺寸原画帧），配合历史抽屉惰性分页（首屏 36 张、常驻缩略图封顶 48 张）避免长会话内存持续增长；
   - **现代暗色工作室界面 `Theme`**：纯 C# 代码构建圆角按钮、向上弹出暗色 `ComboBox`、暗色细滚动条与全套 `16×16` 像素对齐矢量几何图标，配合双行时间/帧号读数与多档宽度自适应折叠，彻底消除控件挤压遮挡与字体乱码。
@@ -42,7 +42,7 @@
 | `src/SelfTest.cs` | 自动化回归套件：选框状态机、排序协议、真窗 Win32 焦点/输入法路由、历史队列删除恢复、五档宽度零遮挡、全局 `Tab` 镜像像素闭环 |
 | `src/Core/Playlist.cs` | 优先解析素材库 `DSH_GALLERY_PLAYLIST_FILE` 与 `DSH_GALLERY_SORT_SPEC`，其次跟随 Explorer 窗口排序，兜底 `StrCmpLogicalW` 自然序 |
 | `src/Core/ScreenshotWriter.cs` | 归一化无损裁剪、逐行水平像素镜像、`640px` 预览缩略图生成、异步 PNG 落盘与 `SaveSync` 同步锁 |
-| `src/Mpv/MpvPlayer.cs` | `libmpv` 主播放器封装、`hwdec-extra-frames=48`、GLSL 镜像着色器、单帧零改速与多帧 `12x` 突发步进、回退后恢复播放 PTS 自愈对齐 |
+| `src/Mpv/MpvPlayer.cs` | `libmpv` 主播放器封装、`hwdec-extra-frames=16`、GLSL 镜像着色器、单帧零改速与多帧 `12x` 突发步进、回退后恢复播放 PTS 自愈对齐 |
 | `src/Mpv/MpvThumbnailer.cs` | 第二套轻量软解 `libmpv` 实例，异步提取 64 关键帧锚点与 `0.08s` 密度悬停精确帧 |
 | `src/Ui/VideoHost.cs` | 承载 `mpv` D3D11 渲染窗口的禁焦穿透 `HwndHost`，确保点击、双击与快捷键 100% 落在主窗口 |
 | `src/Ui/FrameNavigator.cs` | 帧导航状态机：后退/跳转单飞合并、`CancelForPlay()` 播放前队列清空、基于命令序号确定性收敛 |

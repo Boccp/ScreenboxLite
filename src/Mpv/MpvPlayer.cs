@@ -155,6 +155,12 @@ namespace ScreenboxLite.Mpv
         private const ulong IdTime = 1, IdDuration = 2, IdPause = 3, IdWidth = 4, IdHeight = 5,
                             IdFps = 6, IdEof = 7, IdVfFps = 8;
 
+        /// <summary>
+        /// D3D11VA 零拷贝硬解额外表面数上限：AV1 硬解在 NVIDIA/Intel/AMD 上受 Texture2DArray 切片总数硬限（RTX 实测 AV1 在 >36 时即发生 64 切片越界静默花屏），
+        /// 16 帧既远高于 mpv 默认值 6（满足连续回退逐帧与抓帧），又跨显卡保持在 AV1/HEVC/H.264 零花屏安全区内。
+        /// </summary>
+        internal static readonly int DefaultHwdecExtraFrames = 16;
+
         public MpvPlayer(Dispatcher ui)
         {
             _ui = ui;
@@ -190,7 +196,7 @@ namespace ScreenboxLite.Mpv
                 Opt("vo", "gpu-next"),
                 Opt("gpu-api", "d3d11"),
                 Opt("hwdec", "auto-safe"),         // 硬解（含 AV1/HEVC），不再需要 ffmpeg 转码
-                Opt("hwdec-extra-frames", "48"),   // 充足的硬解帧池：彻底杜绝频繁回退逐帧/抓帧耗尽 d3d11va 表面导致恢复播放卡顿与花屏乱序
+                Opt("hwdec-extra-frames", DefaultHwdecExtraFrames.ToString(CultureInfo.InvariantCulture)), // 跨显卡 AV1 D3D11VA 安全上限（实测 >36 触发 64 切片越界花屏），兼顾回退逐帧与抓帧帧池余量
                 Opt("aid", startSilent ? "no" : "auto"), // 锁0/静音时直接关闭音轨解码，完全不打开 Windows WASAPI 音频会话且加速起播
                 Opt("sid", "no"),                  // 不加载内封字幕轨，避免 libass 首次扫描系统字体库造成数秒打开卡顿
                 Opt("sub-auto", "no"),             // 禁止打开视频时扫描同目录全部文件匹配外挂字幕（大目录下会阻塞数秒）

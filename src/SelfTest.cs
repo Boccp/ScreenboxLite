@@ -35,6 +35,10 @@ namespace ScreenboxLite
             Crop();
             TimeParsing();
             SortSpec();
+            if (ScreenboxLite.Mpv.MpvPlayer.DefaultHwdecExtraFrames < 8 || ScreenboxLite.Mpv.MpvPlayer.DefaultHwdecExtraFrames > 24)
+            {
+                Failures.Add("hwdec-extra-frames 超出跨显卡 AV1 D3D11VA 安全区间 [8, 24]: " + ScreenboxLite.Mpv.MpvPlayer.DefaultHwdecExtraFrames);
+            }
             if (Program.EnsureLibmpv(true))
             {
                 InputAndFocusWindowTest(null);

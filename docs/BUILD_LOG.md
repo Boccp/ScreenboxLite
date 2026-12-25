@@ -4,6 +4,18 @@
 
 ---
 
+## v2.0.12 构建记录（2026-12-25）
+
+### 1. 根治 AV1 视频在 D3D11VA 零拷贝硬解下主画面静默花屏损坏（缩略图预览正常）
+- **问题根因**：
+  - `MpvPlayer.cs` 在 `v2.0.7` 将 `hwdec-extra-frames` 从默认值 `6` 调高至 `48`；在 NVIDIA 显卡上通过 `d3d11va` 零拷贝硬解 AV1（`av01`）时，基础参考表面数加上 `48` 超过了 `D3D11Texture2D` 数组 64 切片硬上限，导致主画面出现静默显存切片越界花屏（`libmpv` 无任何报错日志，像素 `MAE` 高达 `129~158`、`>99%` 像素失真）。
+  - 实测分界线精确位于 `36 / 37`：`hwdec-extra-frames <= 36` 时逐像素完全一致（`MAE = 0.00`），`>= 37` 即全片花屏；而 `MpvThumbnailer` 采用 `hwdec=no` 软解（`libdav1d`），因此时间轴悬停预览完全正常。
+- **修复方案**（`src/Mpv/MpvPlayer.cs`、`src/SelfTest.cs`）：
+  1. 新增 `MpvPlayer.DefaultHwdecExtraFrames = 16`（约默认值 `6` 的 `2.7×`，既保证连续回退逐帧与抓帧余量，又跨 NVIDIA / Intel / AMD 显卡保持在 AV1 / HEVC / H.264 零花屏安全区内）。
+  2. 在 `SelfTest.Run()` 中新增断言守卫，限制 `DefaultHwdecExtraFrames` 位于安全区间 `[8, 24]`。
+
+---
+
 ## v2.0.11 构建记录（2026-12-17）
 
 ### 1. 根治打开视频卡顿数秒、截图模式二次 `~` 键偶发卡住及后台无效提示音
