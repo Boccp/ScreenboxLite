@@ -19,7 +19,7 @@ namespace ScreenboxLite.Ui
     {
         private enum Op { None, StepForward, StepBack, Seek }
 
-        private const int MaxForwardPlaySteps = 60;   // 前进超过该帧数改用 seek
+        private const int MaxForwardPlaySteps = 2;    // 仅 1~2 帧用原生单帧步进；3 帧及以上连滚直接合并为精确跳转，杜绝自动快进跑帧
 
         private readonly MpvPlayer _player;
         private readonly DispatcherTimer _watchdog;
@@ -50,11 +50,16 @@ namespace ScreenboxLite.Ui
             _player.PlaybackRestart += OnPlaybackRestart;
             _player.TimeChanged += OnTimeChanged;
             _player.PauseChanged += OnPauseChanged;
-            // 安全兜底（4K60 10s 超长 GOP 冷回退硬解约需 1.25s，留足 5s 仅防损坏流卡死）
-            _watchdog = new DispatcherTimer(TimeSpan.FromMilliseconds(5000), DispatcherPriority.Background, (s, e) =>
+            _player.StepCompleted += OnStepCompleted;
+            // 安全兜底（StepForward 单帧步进 350ms 快速兜底并强制归位暂停；4K 超长 GOP 冷回退保留 2500ms）
+            _watchdog = new DispatcherTimer(TimeSpan.FromMilliseconds(2500), DispatcherPriority.Background, (s, e) =>
             {
                 ((DispatcherTimer)s).Stop();
                 if (_inFlight == Op.None) return;
+                if (_inFlight == Op.StepForward)
+                {
+                    _player.AbortStepToPause();
+                }
                 Log.Warn("导航操作超时兜底: " + _inFlight + " cmd=#" + _inFlightCmdId + " 预期 " + _expect);
                 Finish();
             }, ui);
@@ -70,6 +75,7 @@ namespace ScreenboxLite.Ui
             _expect = -1;
             _watchdog.Stop();
             TargetTime = 0;
+            _player.ClearActiveStep();
             _player.EndStepping();
         }
 
@@ -82,6 +88,7 @@ namespace ScreenboxLite.Ui
             _pendingSeek = -1;
             _expect = -1;
             _watchdog.Stop();
+            _player.ClearActiveStep();
             _player.EndStepping();
             TargetTime = _player.TimePos;
         }
@@ -94,13 +101,25 @@ namespace ScreenboxLite.Ui
             double fd = _player.FrameDuration;
             TargetTime = Clamp(BaseTime() + frames * fd);
 
-            // 若已有后退/精确跳转在途：统一合并进 _pendingSeek（单飞节流），等当前解码帧落定后一步到位跳往最新目标，
-            // 避免滚轮连滚时向 d3d11va 连续狂发数十次并发 flush/seek 污染硬解参考帧池。
-            if (_inFlight == Op.StepBack || _inFlight == Op.Seek)
+            // 若已有导航在途：
+            // - 后退/精确跳转在途，或正向连滚累计超过 2 帧/方向反转：统一合并进单飞 _pendingSeek，一步到位落到最新目标帧；
+            // - 杜绝积攒几十帧后以 frame-step 连续播放在屏幕上造成“没播放却像在自动播放”的现象。
+            if (_inFlight != Op.None)
             {
-                _pendingFrames = 0;
-                _pendingSeek = TargetTime;
-                _pendingSeekExact = true;
+                if (_pendingSeek >= 0 || _inFlight == Op.StepBack || _inFlight == Op.Seek)
+                {
+                    _pendingFrames = 0;
+                    _pendingSeek = TargetTime;
+                    _pendingSeekExact = true;
+                    return;
+                }
+                _pendingFrames += frames;
+                if (_pendingFrames < 0 || _pendingFrames > MaxForwardPlaySteps)
+                {
+                    _pendingFrames = 0;
+                    _pendingSeek = TargetTime;
+                    _pendingSeekExact = true;
+                }
                 return;
             }
 
@@ -214,6 +233,7 @@ namespace ScreenboxLite.Ui
             _inFlightExact = exact;
             _expect = Clamp(expect);
             _watchdog.Stop();
+            _watchdog.Interval = TimeSpan.FromMilliseconds(op == Op.StepForward ? 350 : 2500);
             _watchdog.Start();
         }
 
@@ -245,10 +265,18 @@ namespace ScreenboxLite.Ui
             if (_inFlight == Op.StepForward) CheckStepForwardDone();
         }
 
+        private void OnStepCompleted(ulong stepCmdId)
+        {
+            if (_inFlight == Op.StepForward && stepCmdId >= _inFlightCmdId)
+            {
+                Finish();
+            }
+        }
+
         private void CheckStepForwardDone()
         {
             if (_inFlight != Op.StepForward || _player.LastAckedCmdId < _inFlightCmdId) return;
-            if (_player.LivePaused || _player.EofReached) Finish();
+            if (!_player.IsSteppingInCore && (_player.LivePaused || _player.EofReached)) Finish();
         }
 
         private void Finish()

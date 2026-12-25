@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Threading;
 using System.Windows;
@@ -42,10 +43,11 @@ namespace ScreenboxLite.Ui
         private int _grabHandledId;
         private int _grabEpoch;
         private bool _grabWantMirror;
-        private bool _grabForFullCapture;
+        private readonly Queue<Rect?> _pendingGrabSaveCrops = new Queue<Rect?>();
+        private readonly List<Rect?> _deferredNavSaveCrops = new List<Rect?>();
+        private DispatcherTimer _deferredSaveFallbackTimer;
         private volatile bool _grabWorkerBusy;
 
-        private bool _saveWhenReady;
         private string _lastSavedPath;
         private Rect _lastBounds = Rect.Empty;
 
@@ -61,6 +63,18 @@ namespace ScreenboxLite.Ui
         internal bool IsVideoMirrored { get { return _videoMirrored; } }
         internal BitmapSource FrozenFrameForTest { get { return _hasFrozenFrame ? _frozenSurface : null; } }
         internal string TempSaveFolderOverride;
+
+        internal bool HasPendingAsyncCaptures
+        {
+            get
+            {
+                if (_deferredNavSaveCrops.Count > 0) return true;
+                lock (_grabSync)
+                {
+                    return _pendingGrabSaveCrops.Count > 0;
+                }
+            }
+        }
 
         private static DoubleCollection CreateFrozenDash(double a, double b)
         {
@@ -92,6 +106,28 @@ namespace ScreenboxLite.Ui
             ReleaseFrozenBuffers();
         }
 
+        internal void CancelPendingExitCapture()
+        {
+            _deferredNavSaveCrops.Clear();
+            if (_deferredSaveFallbackTimer != null) _deferredSaveFallbackTimer.Stop();
+            lock (_grabSync)
+            {
+                _pendingGrabSaveCrops.Clear();
+            }
+        }
+
+        internal void FlushDeferredExitCapturesOnNavSettled()
+        {
+            if (_deferredNavSaveCrops.Count == 0) return;
+            if (_deferredSaveFallbackTimer != null) _deferredSaveFallbackTimer.Stop();
+            var list = new List<Rect?>(_deferredNavSaveCrops);
+            _deferredNavSaveCrops.Clear();
+            for (int i = 0; i < list.Count; i++)
+            {
+                EnqueueAsyncCropCapture(list[i]);
+            }
+        }
+
         internal void ReleaseFrozenBuffers()
         {
             _hasFrozenFrame = false;
@@ -102,6 +138,7 @@ namespace ScreenboxLite.Ui
             {
                 _grabEpoch++;
                 _grabHandledId = _grabReqId;
+                _pendingGrabSaveCrops.Clear();
                 if (_uiFrameBuf != null) _uiFrameBuf.Clear();
                 if (_workerFrameBuf != null) _workerFrameBuf.Clear();
             }
@@ -109,9 +146,14 @@ namespace ScreenboxLite.Ui
 
         private void HandleTilde()
         {
-            if (_player.CurrentPath == null || !_player.HasVideo)
+            if (_player.CurrentPath == null)
             {
                 ShowToast("请先打开视频");
+                return;
+            }
+            if (!_player.HasVideo)
+            {
+                ShowToast("视频加载中，请稍候");
                 return;
             }
             if (!_shotActive)
@@ -119,13 +161,56 @@ namespace ScreenboxLite.Ui
                 EnterScreenshotMode();
                 return;
             }
-            // 模式内再按 ~：确认保存（若帧还在落定或首次/换帧抓图尚未就绪，等它完成后自动保存）
-            if (_nav.Busy || !_hasFrozenFrame || IsGrabPendingOrBusy())
+
+            // 模式内再按 ~：始终 0ms 立即退出截图模式（彻底杜绝因后台寻帧或抓帧未完导致界面卡死在截图模式无法交互）；
+            // 若当前帧已就绪且无导航在途则当场裁剪落队，否则锁定当前选框并在后台帧落定瞬间自动完成抓帧裁剪。
+            if (!_nav.Busy && _hasFrozenFrame && _uiFrameBuf.IsValid && !IsGrabPendingOrBusy())
             {
-                _saveWhenReady = true;
+                SaveCurrentSelection();
                 return;
             }
-            SaveCurrentSelection();
+
+            Rect? norm = CaptureNormalizedSelectionAndPersist();
+            ExitScreenshotMode();
+
+            if (_nav.Busy)
+            {
+                _deferredNavSaveCrops.Add(norm);
+                EnsureDeferredSaveFallbackTimer();
+            }
+            else
+            {
+                EnqueueAsyncCropCapture(norm);
+            }
+        }
+
+        private void EnsureDeferredSaveFallbackTimer()
+        {
+            if (_deferredSaveFallbackTimer == null)
+            {
+                _deferredSaveFallbackTimer = new DispatcherTimer(DispatcherPriority.Normal)
+                {
+                    Interval = TimeSpan.FromMilliseconds(650)
+                };
+                _deferredSaveFallbackTimer.Tick += (s, e) =>
+                {
+                    _deferredSaveFallbackTimer.Stop();
+                    FlushDeferredExitCapturesOnNavSettled();
+                };
+            }
+            _deferredSaveFallbackTimer.Stop();
+            _deferredSaveFallbackTimer.Start();
+        }
+
+        private Rect? CaptureNormalizedSelectionAndPersist()
+        {
+            Rect? norm = _crop.Normalized(VideoRect());
+            if (norm.HasValue && !SameNormalizedRect(_settings.LastCrop, norm.Value))
+            {
+                _settings.LastCrop = norm.Value;
+                _settings.Save();
+            }
+            return norm;
         }
 
         private bool IsGrabPendingOrBusy()
@@ -142,7 +227,6 @@ namespace ScreenboxLite.Ui
 
             _shotActive = true;
             _hasFrozenFrame = false;
-            _saveWhenReady = false;
             _lastAimSx = -1;
             _lastAimSy = -1;
             _crop.Reset();
@@ -163,7 +247,7 @@ namespace ScreenboxLite.Ui
             StartOutsideMouseTracking();
             UpdateAim(Mouse.GetPosition(_overlayRoot));
 
-            RequestAsyncGrab(false);
+            RequestAsyncGrab();
         }
 
         private void ExitScreenshotMode()
@@ -172,11 +256,10 @@ namespace ScreenboxLite.Ui
             if (_overlayRoot.IsMouseCaptured) _overlayRoot.ReleaseMouseCapture();
             _shotActive = false;
             _hasFrozenFrame = false;
-            _saveWhenReady = false;
             lock (_grabSync)
             {
-                // 取消尚未完成的普通预览抓帧请求（保留“截全帧”请求）
-                if (!_grabForFullCapture) _grabHandledId = _grabReqId;
+                // 若无待落盘的异步裁剪请求，取消尚未完成的普通预览抓帧请求
+                if (_pendingGrabSaveCrops.Count == 0) _grabHandledId = _grabReqId;
             }
             HideShotShield();
             _crop.Reset();
@@ -191,8 +274,8 @@ namespace ScreenboxLite.Ui
             FocusMain();
         }
 
-        /// <summary>请求后台单飞线程抓取最新视频帧（多次连发自动合并为最新一次）。</summary>
-        private void RequestAsyncGrab(bool fullCaptureImmediateSave)
+        /// <summary>请求后台单飞线程抓取最新视频帧用于截图模式冻结预览（多次连发自动合并为最新一次）。</summary>
+        private void RequestAsyncGrab()
         {
             if (_grabDisposed || _player == null) return;
             EnsureGrabWorker();
@@ -200,7 +283,20 @@ namespace ScreenboxLite.Ui
             {
                 _grabReqId++;
                 _grabWantMirror = _videoMirrored;
-                if (fullCaptureImmediateSave) _grabForFullCapture = true;
+            }
+            _grabWake.Set();
+        }
+
+        /// <summary>将指定归一化选框（null 为全帧）排入后台单飞抓帧保存队列，抓帧完成立即自动裁剪落盘。</summary>
+        private void EnqueueAsyncCropCapture(Rect? normalizedCrop)
+        {
+            if (_grabDisposed || _player == null) return;
+            EnsureGrabWorker();
+            lock (_grabSync)
+            {
+                _pendingGrabSaveCrops.Enqueue(normalizedCrop);
+                _grabReqId++;
+                _grabWantMirror = _videoMirrored;
             }
             _grabWake.Set();
         }
@@ -215,18 +311,22 @@ namespace ScreenboxLite.Ui
                 int reqId;
                 int epoch;
                 bool wantMirror;
-                bool forFullCapture;
+                List<Rect?> saveCrops = null;
                 RawFrameBuffer targetBuf;
                 lock (_grabSync)
                 {
-                    if (_grabReqId == _grabHandledId && !_grabForFullCapture)
+                    if (_grabReqId == _grabHandledId && _pendingGrabSaveCrops.Count == 0)
                         continue;
                     reqId = _grabReqId;
                     _grabHandledId = reqId;
                     epoch = _grabEpoch;
                     wantMirror = _grabWantMirror;
-                    forFullCapture = _grabForFullCapture;
-                    _grabForFullCapture = false;
+                    if (_pendingGrabSaveCrops.Count > 0)
+                    {
+                        saveCrops = new List<Rect?>(_pendingGrabSaveCrops.Count);
+                        while (_pendingGrabSaveCrops.Count > 0)
+                            saveCrops.Add(_pendingGrabSaveCrops.Dequeue());
+                    }
                     _grabWorkerBusy = true;
                     targetBuf = _workerFrameBuf;
                 }
@@ -257,7 +357,7 @@ namespace ScreenboxLite.Ui
                     {
                         _grabWorkerBusy = false;
                         staleEpoch = (epoch != _grabEpoch);
-                        hasNewer = (_grabReqId != reqId) || _grabForFullCapture;
+                        hasNewer = (_grabReqId != reqId) || (_pendingGrabSaveCrops.Count > 0);
                         if (!staleEpoch && ok && targetBuf.IsValid)
                         {
                             // O(1) 交换前后缓冲区指针，全程零大数组重分配
@@ -270,16 +370,17 @@ namespace ScreenboxLite.Ui
                     if (staleEpoch) return;
 
                     Perf.Record("shot.grab.async", elapsedMs);
-                    OnGrabCompletedOnUi(ok && readyBuf != null, forFullCapture, hasNewer);
+                    OnGrabCompletedOnUi(ok && readyBuf != null, saveCrops, hasNewer);
                 }));
             }
         }
 
-        private void OnGrabCompletedOnUi(bool ok, bool forFullCapture, bool hasNewer)
+        private void OnGrabCompletedOnUi(bool ok, List<Rect?> saveCrops, bool hasNewer)
         {
-            if (forFullCapture)
+            if (saveCrops != null && saveCrops.Count > 0)
             {
-                if (!ok || !_uiFrameBuf.IsValid)
+                // 若本次实时抓帧因损坏包暂未拿到新帧，但 _uiFrameBuf 已有同文件最近有效冻结帧，仍优先完成保存，绝不吞掉用户截图
+                if (!_uiFrameBuf.IsValid)
                 {
                     ShowToast("截取画面失败");
                 }
@@ -287,11 +388,14 @@ namespace ScreenboxLite.Ui
                 {
                     if (_uiFrameBuf.IsMirrored != _videoMirrored)
                         _uiFrameBuf.FlipHorizontalInPlace();
-                    int cw, ch, cStride;
-                    byte[] fullBytes = ScreenshotWriter.ExtractCroppedBgr32(
-                        _uiFrameBuf.Pixels, _uiFrameBuf.Width, _uiFrameBuf.Height, _uiFrameBuf.Stride, null,
-                        out cw, out ch, out cStride);
-                    SaveCroppedBytes(fullBytes, cw, ch, cStride);
+                    for (int i = 0; i < saveCrops.Count; i++)
+                    {
+                        int cw, ch, cStride;
+                        byte[] cropped = ScreenshotWriter.ExtractCroppedBgr32(
+                            _uiFrameBuf.Pixels, _uiFrameBuf.Width, _uiFrameBuf.Height, _uiFrameBuf.Stride, saveCrops[i],
+                            out cw, out ch, out cStride);
+                        SaveCroppedBytes(cropped, cw, ch, cStride);
+                    }
                 }
             }
 
@@ -327,12 +431,6 @@ namespace ScreenboxLite.Ui
             RenderSelection();
             _lastAimSx = -1; // 新帧像素已更新，强制刷新放大镜光标点色值
             UpdateAim(Mouse.GetPosition(_overlayRoot));
-
-            if (!hasNewer && _saveWhenReady && !_nav.Busy)
-            {
-                _saveWhenReady = false;
-                SaveCurrentSelection();
-            }
         }
 
         private void UploadUiBufferToFrozenSurface()
@@ -417,7 +515,7 @@ namespace ScreenboxLite.Ui
         private void RefreshFrozenFrameAsync()
         {
             if (!_shotActive) return;
-            RequestAsyncGrab(false);
+            RequestAsyncGrab();
         }
 
         private static bool SameNormalizedRect(Rect? a, Rect b)
@@ -433,12 +531,7 @@ namespace ScreenboxLite.Ui
         private void SaveCurrentSelection()
         {
             if (!_hasFrozenFrame || !_uiFrameBuf.IsValid) return;
-            Rect? norm = _crop.Normalized(VideoRect());
-            if (norm.HasValue && !SameNormalizedRect(_settings.LastCrop, norm.Value))
-            {
-                _settings.LastCrop = norm.Value;
-                _settings.Save();
-            }
+            Rect? norm = CaptureNormalizedSelectionAndPersist();
 
             int cw, ch, cStride;
             byte[] croppedBytes = ScreenshotWriter.ExtractCroppedBgr32(
@@ -452,7 +545,7 @@ namespace ScreenboxLite.Ui
         /// <summary>“跳转并全屏截图”：异步抓帧并直接保存整帧（自动遵循当前水平镜像状态），绝不阻塞 UI 线程。</summary>
         private void CaptureFullFrameNow()
         {
-            RequestAsyncGrab(true);
+            EnqueueAsyncCropCapture(null);
         }
 
         private void SaveCroppedBytes(byte[] pixels, int width, int height, int stride)

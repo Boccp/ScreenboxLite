@@ -55,8 +55,19 @@ if ($Test) {
     try {
         Copy-Item -LiteralPath $exe -Destination $tmpTestExe -Force
         $env:SCREENBOX_LIBMPV_DIR = (Join-Path $root 'lib')
-        $p = Start-Process -FilePath $tmpTestExe -ArgumentList '--self-test' -Wait -PassThru -NoNewWindow
-        if ($p.ExitCode -ne 0) { throw "自检失败（退出码 $($p.ExitCode)），详见 %LocalAppData%\ScreenboxLite\logs" }
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $tmpTestExe
+        $psi.Arguments = '--self-test'
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardOutput = $true
+        $psi.StandardOutputEncoding = [Text.Encoding]::Default
+        $p = [System.Diagnostics.Process]::Start($psi)
+        $testOut = $p.StandardOutput.ReadToEnd().Trim()
+        $p.WaitForExit()
+        if ($p.ExitCode -ne 0) {
+            $detail = if ($testOut) { "：$testOut" } else { '' }
+            throw "自检失败（退出码 $($p.ExitCode)）$detail，详见 %LocalAppData%\ScreenboxLite\logs"
+        }
         Write-Host '  自检通过' -ForegroundColor Green
     } finally {
         $env:SCREENBOX_LIBMPV_DIR = $prevLibEnv

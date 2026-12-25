@@ -307,6 +307,16 @@ namespace ScreenboxLite.Ui
                     handled = true;
                     return new IntPtr(3 /* MA_NOACTIVATE */);
                 }
+                if (msg == 0x0120 /* WM_MENUCHAR */)
+                {
+                    handled = true;
+                    return new IntPtr(1 << 16);
+                }
+                if (msg == 0x0106 /* WM_SYSCHAR */ && !IsTypingInJumpBox())
+                {
+                    handled = true;
+                    return IntPtr.Zero;
+                }
                 if (msg == 0x0100 || msg == 0x0104 || msg == 0x0101 || msg == 0x0105)
                 {
                     if (ProcessRawKeyMessage(_mainHwnd, msg, wParam, lParam))

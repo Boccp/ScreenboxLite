@@ -24,6 +24,8 @@ namespace ScreenboxLite.Core
     /// </summary>
     internal sealed class Settings
     {
+        public static bool SelfTestMode;
+
         public double Volume;            // 0..1
         public bool IsMuted = true;
         public bool VolumeZeroLocked = true;
@@ -35,6 +37,7 @@ namespace ScreenboxLite.Core
         public static Settings Load()
         {
             var s = new Settings();
+            if (SelfTestMode) return s;
             try
             {
                 if (!File.Exists(AppPaths.SettingsFile)) return s;
@@ -80,6 +83,7 @@ namespace ScreenboxLite.Core
 
         public void Save()
         {
+            if (SelfTestMode) return;
             try
             {
                 Directory.CreateDirectory(AppPaths.DataDir);

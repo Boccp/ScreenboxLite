@@ -100,7 +100,13 @@ namespace ScreenboxLite.Mpv
 
         // 后台事件线程实时同步的无锁状态（供 UI 线程零阻塞读取，绝不在 UI 线程调用同步 mpv_get_property）
         private long _liveTimePosBits;
-        private volatile bool _livePaused = true;
+        private volatile bool _corePaused = true;
+        private volatile bool _coreEof;
+        private volatile bool _userPaused = true;
+        private long _activeStepCmdId;
+        private ulong _workerLastAckedCmdId;
+        private ulong _workerLastAckedAnyId;
+        private ulong _lastPauseSetId;
         private int _timePostQueued;
 
         // ---- UI 线程可读的状态 ----
@@ -121,10 +127,16 @@ namespace ScreenboxLite.Mpv
             get { return BitConverter.Int64BitsToDouble(Interlocked.Read(ref _liveTimePosBits)); }
         }
 
-        /// <summary>后台事件线程实时维护的暂停状态（无锁读取，不触发同步 libmpv 调用）。</summary>
+        /// <summary>后台事件线程实时维护的 mpv 内核暂停标志（无锁读取，不触发同步 libmpv 调用）。</summary>
         public bool LivePaused
         {
-            get { return _livePaused; }
+            get { return _corePaused; }
+        }
+
+        /// <summary>当前是否有尚未落定的 frame-step 步进命令在 mpv 内核中执行。</summary>
+        public bool IsSteppingInCore
+        {
+            get { return Interlocked.Read(ref _activeStepCmdId) != 0; }
         }
 
         /// <summary>帧时长（秒），fps 未知时按 30fps 估计。</summary>
@@ -138,6 +150,7 @@ namespace ScreenboxLite.Mpv
         public event Action VideoChanged;          // 尺寸/帧率/时长
         public event Action VideoReconfig;         // VO 重新配置（窗口可能重建）
         public event Action<ulong, int> CommandReply; // (cmdId, error)
+        public event Action<ulong> StepCompleted;  // frame-step 帧呈现完毕且内核重新归位暂停
 
         private const ulong IdTime = 1, IdDuration = 2, IdPause = 3, IdWidth = 4, IdHeight = 5,
                             IdFps = 6, IdEof = 7, IdVfFps = 8;
@@ -153,7 +166,7 @@ namespace ScreenboxLite.Mpv
             return (v >> 16) + "." + (v & 0xFFFF);
         }
 
-        public void Initialize(IntPtr hostHwnd)
+        public void Initialize(IntPtr hostHwnd, bool startSilent = true)
         {
             _h = MpvNative.mpv_create();
             if (_h == IntPtr.Zero) throw new InvalidOperationException("mpv_create 失败");
@@ -178,14 +191,21 @@ namespace ScreenboxLite.Mpv
                 Opt("gpu-api", "d3d11"),
                 Opt("hwdec", "auto-safe"),         // 硬解（含 AV1/HEVC），不再需要 ffmpeg 转码
                 Opt("hwdec-extra-frames", "48"),   // 充足的硬解帧池：彻底杜绝频繁回退逐帧/抓帧耗尽 d3d11va 表面导致恢复播放卡顿与花屏乱序
+                Opt("aid", startSilent ? "no" : "auto"), // 锁0/静音时直接关闭音轨解码，完全不打开 Windows WASAPI 音频会话且加速起播
+                Opt("sid", "no"),                  // 不加载内封字幕轨，避免 libass 首次扫描系统字体库造成数秒打开卡顿
+                Opt("sub-auto", "no"),             // 禁止打开视频时扫描同目录全部文件匹配外挂字幕（大目录下会阻塞数秒）
+                Opt("audio-file-auto", "no"),      // 禁止扫描同目录匹配外挂音轨
                 Opt("audio-pitch-correction", "yes"),
                 Opt("hr-seek", "yes"),             // 绝对定位一律精确到帧
                 Opt("hr-seek-framedrop", "yes"),   // 实测：精确跳转快约 2 倍、4K 长 GOP 回退 p50 从 1180ms 降至 83ms，落点一致
-                Opt("cache", "yes"),               // 本地文件也开 demuxer 缓存：回退/重复定位不再读盘
-                Opt("demuxer-max-bytes", "256MiB"),
-                Opt("demuxer-max-back-bytes", "256MiB"),
+                Opt("cache", "auto"),              // 本地文件走原生随机访问 + demuxer 包缓存，避免 stream_cache 预读阻塞 .ts/mp4 首包探测
+                Opt("demuxer-lavf-analyzeduration", "0.8"), // 限制流信息探测上限 0.8s（默认 5s 会使含空子流的 .ts 打开卡顿 3.6~5.1s）
+                Opt("demuxer-lavf-probesize", "4194304"),   // 4MiB 快速首帧探测
+                Opt("demuxer-max-bytes", "128MiB"),
+                Opt("demuxer-max-back-bytes", "128MiB"),
                 Opt("screenshot-format", "png")
             };
+            _audioEnabled = !startSilent;
             foreach (var kv in opts) SetOption(kv.Key, kv.Value);
             // 调优/对比实验用：SCREENBOX_MPV_OPTS="key=value;key2=value2"
             string extra = Environment.GetEnvironmentVariable("SCREENBOX_MPV_OPTS");
@@ -201,7 +221,8 @@ namespace ScreenboxLite.Mpv
             int err = MpvNative.mpv_initialize(_h);
             if (err < 0) throw new InvalidOperationException("mpv_initialize 失败: " + MpvNative.ErrorString(err));
 
-            MpvNative.mpv_request_log_messages(_h, MpvNative.Utf8("warn"));
+            // 仅订阅 error 级别日志，避免损坏 .ts (mpegts) 流解复用时每秒数千条 Packet corrupt 警告塞满 libmpv 事件环导致丢事件
+            MpvNative.mpv_request_log_messages(_h, MpvNative.Utf8("error"));
             Observe(IdTime, "time-pos", MpvFormat.Double);
             Observe(IdDuration, "duration", MpvFormat.Double);
             Observe(IdPause, "pause", MpvFormat.Flag);
@@ -236,6 +257,7 @@ namespace ScreenboxLite.Mpv
 
         private double _userSpeed = 1.0;
         private bool _turboActive;
+        private bool _audioEnabled;
         private volatile bool _dirtyForResume;
         private volatile bool _horizontalMirror;
         private static string _hflipShaderPath;
@@ -250,6 +272,8 @@ namespace ScreenboxLite.Mpv
             CurrentPath = path;
             TimePos = 0;
             Interlocked.Exchange(ref _liveTimePosBits, BitConverter.DoubleToInt64Bits(0.0));
+            Interlocked.Exchange(ref _activeStepCmdId, 0);
+            _coreEof = false;
             Duration = 0;
             EofReached = false;
             _dirtyForResume = false;
@@ -259,6 +283,7 @@ namespace ScreenboxLite.Mpv
 
         public void SetPause(bool pause)
         {
+            Interlocked.Exchange(ref _activeStepCmdId, 0);
             EndStepping();
             if (!pause && _dirtyForResume)
             {
@@ -271,9 +296,37 @@ namespace ScreenboxLite.Mpv
                         SeekAbsolute(Math.Max(0, pts - FrameDuration * 0.25), true);
                 }
             }
-            _livePaused = pause;
-            Paused = pause; // 立即反映到 UI，mpv 异步回报后再校正
-            SetFlagAsync("pause", pause);
+            _userPaused = pause;
+            if (Paused != pause)
+            {
+                Paused = pause;
+                Raise(PauseChanged);
+            }
+            ulong pid = (ulong)Interlocked.Increment(ref _nextCmdId);
+            _lastPauseSetId = pid;
+            SetFlagAsync("pause", pause, pid);
+        }
+
+        public void ClearActiveStep()
+        {
+            Interlocked.Exchange(ref _activeStepCmdId, 0);
+        }
+
+        public void AbortStepToPause()
+        {
+            if (Interlocked.Exchange(ref _activeStepCmdId, 0) != 0)
+            {
+                EndStepping();
+                _userPaused = true;
+                if (!Paused)
+                {
+                    Paused = true;
+                    Raise(PauseChanged);
+                }
+                ulong pid = (ulong)Interlocked.Increment(ref _nextCmdId);
+                _lastPauseSetId = pid;
+                SetFlagAsync("pause", true, pid);
+            }
         }
 
         public void SetSpeed(double speed)
@@ -284,6 +337,14 @@ namespace ScreenboxLite.Mpv
 
         public void SetVolume(double volume01) { SetDoubleAsync("volume", Math.Round(volume01 * 100.0, 1)); }
         public void SetMute(bool mute) { SetFlagAsync("mute", mute); }
+
+        /// <summary>锁0或静音时彻底关闭音轨解码与 WASAPI 音频流（0 后台音频会话占用）；解除静音且音量 > 0 时即时切回 auto。</summary>
+        public void SetAudioTrackEnabled(bool enabled)
+        {
+            if (_disposed || _h == IntPtr.Zero || _audioEnabled == enabled) return;
+            _audioEnabled = enabled;
+            CommandAsync("set", "aid", enabled ? "auto" : "no");
+        }
 
         /// <summary>GPU 着色器级无损水平镜像翻转（异步投递，绝不在 UI 线程阻塞等待 VO 编译着色器）。</summary>
         public void SetHorizontalMirror(bool mirror)
@@ -324,35 +385,39 @@ namespace ScreenboxLite.Mpv
         /// <summary>精确定位（exact=false 时只到关键帧，用于拖动预览）。</summary>
         public ulong SeekAbsolute(double seconds, bool exact)
         {
+            Interlocked.Exchange(ref _activeStepCmdId, 0);
             return CommandAsync("seek", seconds.ToString("0.######", CultureInfo.InvariantCulture), exact ? "absolute+exact" : "absolute+keyframes");
         }
 
         public enum StepMode { Play, Seek, Turbo }
 
         /// <summary>
-        /// 逐帧前进方式：单帧步进由 mpv 原生立即呈现下一帧（不改动 speed，杜绝音频时钟失步）；
-        /// 多帧突发连滚（frames > 1）临时提速至 12x 快速跨帧，落定或恢复播放时立即还原用户倍速。
+        /// 逐帧前进方式：仅对 1~2 帧微小步进使用原生 frame-step（绝不篡改 speed 为 12x，彻底杜绝自动快进跑帧与音画失步警告）；
+        /// 3 帧及以上连滚由 FrameNavigator 直接合并为单次 hr-seek-framedrop 精确跳转。
         /// </summary>
-        public static StepMode ForwardStepMode = StepMode.Turbo;
+        public static StepMode ForwardStepMode = StepMode.Play;
 
         public ulong FrameStep(int frames)
         {
-            string n = frames.ToString(CultureInfo.InvariantCulture);
+            int count = Math.Max(1, frames);
+            string n = count.ToString(CultureInfo.InvariantCulture);
+            _dirtyForResume = true;
+            ulong cid;
             switch (ForwardStepMode)
             {
                 case StepMode.Seek:
-                    return CommandAsync("frame-step", n, "seek");
-                case StepMode.Turbo:
-                    if (frames > 1 && !_turboActive)
-                    {
-                        _turboActive = true;
-                        _dirtyForResume = true;
-                        SetDoubleAsync("speed", 12.0);
-                    }
-                    return CommandAsync("frame-step", n, "mute");
+                    cid = CommandAsync("frame-step", n, "seek");
+                    break;
                 default:
-                    return CommandAsync("frame-step", n);
+                    cid = CommandAsync("frame-step", n, "mute");
+                    break;
             }
+            if (cid != 0)
+            {
+                Interlocked.Exchange(ref _activeStepCmdId, (long)cid);
+                MpvNative.mpv_wakeup(_h);
+            }
+            return cid;
         }
 
         /// <summary>逐帧序列结束（由导航器调用），恢复用户设定的正常播放速度。</summary>
@@ -367,6 +432,7 @@ namespace ScreenboxLite.Mpv
 
         public ulong FrameBackStep()
         {
+            Interlocked.Exchange(ref _activeStepCmdId, 0);
             _dirtyForResume = true;
             return CommandAsync("frame-back-step");
         }
@@ -586,11 +652,11 @@ namespace ScreenboxLite.Mpv
             return MpvNative.mpv_get_property(_h, MpvNative.Utf8(name), MpvFormat.Double, out v) >= 0 ? v : fallback;
         }
 
-        private void SetFlagAsync(string name, bool value)
+        private void SetFlagAsync(string name, bool value, ulong replyId = 0)
         {
             if (_disposed || _h == IntPtr.Zero) return;
             int v = value ? 1 : 0;
-            MpvNative.mpv_set_property_async(_h, 0, MpvNative.Utf8(name), MpvFormat.Flag, ref v);
+            MpvNative.mpv_set_property_async(_h, replyId, MpvNative.Utf8(name), MpvFormat.Flag, ref v);
         }
 
         private void SetDoubleAsync(string name, double value)
@@ -605,12 +671,55 @@ namespace ScreenboxLite.Mpv
             int pFlag;
             if (MpvNative.mpv_get_property(_h, MpvNative.Utf8("pause"), MpvFormat.Flag, out pFlag) >= 0)
             {
-                _livePaused = pFlag != 0;
+                _corePaused = pFlag != 0;
+            }
+            int eofFlag;
+            if (MpvNative.mpv_get_property(_h, MpvNative.Utf8("eof-reached"), MpvFormat.Flag, out eofFlag) >= 0)
+            {
+                _coreEof = eofFlag != 0;
             }
             double tp;
             if (MpvNative.mpv_get_property(_h, MpvNative.Utf8("time-pos"), MpvFormat.Double, out tp) >= 0)
             {
                 Interlocked.Exchange(ref _liveTimePosBits, BitConverter.DoubleToInt64Bits(tp));
+            }
+        }
+
+        /// <summary>
+        /// 在后台事件线程精确探测 frame-step 是否已完成：
+        /// libmpv 执行 frame-step 时会在内部短暂把 pause 从 1 切到 0 再切回 1，因首尾均为 1 常被属性观察器合并而不发 IdPause 事件；
+        /// 通过在步进在途期间以 8ms 细粒度唤醒复核内核 pause/eof 状态，彻底根除 StepForward 苦等 5 秒超时兜底的假死 Bug。
+        /// </summary>
+        private void CheckActiveStepOnWorker()
+        {
+            long stepId = Interlocked.Read(ref _activeStepCmdId);
+            if (stepId <= 0 || _disposed || _h == IntPtr.Zero) return;
+            ulong uStepId = (ulong)stepId;
+            if (_workerLastAckedCmdId < uStepId) return;
+
+            int pFlag = 0;
+            int eofFlag = 0;
+            bool gotPause = MpvNative.mpv_get_property(_h, MpvNative.Utf8("pause"), MpvFormat.Flag, out pFlag) >= 0;
+            bool gotEof = MpvNative.mpv_get_property(_h, MpvNative.Utf8("eof-reached"), MpvFormat.Flag, out eofFlag) >= 0;
+            if (gotPause) _corePaused = pFlag != 0;
+            if (gotEof) _coreEof = eofFlag != 0;
+
+            if (_corePaused || _coreEof)
+            {
+                if (Interlocked.CompareExchange(ref _activeStepCmdId, 0, stepId) == stepId)
+                {
+                    double tp;
+                    if (MpvNative.mpv_get_property(_h, MpvNative.Utf8("time-pos"), MpvFormat.Double, out tp) >= 0)
+                    {
+                        Interlocked.Exchange(ref _liveTimePosBits, BitConverter.DoubleToInt64Bits(tp));
+                    }
+                    Post(() =>
+                    {
+                        TimePos = LiveTimePos;
+                        var h = StepCompleted;
+                        if (h != null) h(uStepId);
+                    });
+                }
             }
         }
 
@@ -620,7 +729,8 @@ namespace ScreenboxLite.Mpv
         {
             while (!_disposed)
             {
-                IntPtr evPtr = MpvNative.mpv_wait_event(_h, -1);
+                bool stepping = Interlocked.Read(ref _activeStepCmdId) != 0;
+                IntPtr evPtr = MpvNative.mpv_wait_event(_h, stepping ? 0.008 : -1.0);
                 if (evPtr == IntPtr.Zero) continue;
                 var ev = (MpvEvent)Marshal.PtrToStructure(evPtr, typeof(MpvEvent));
                 try
@@ -630,7 +740,10 @@ namespace ScreenboxLite.Mpv
                         case MpvEventId.Shutdown:
                             return;
                         case MpvEventId.None:
+                            break;
                         case MpvEventId.SetPropertyReply:
+                            if (ev.ReplyUserdata > _workerLastAckedAnyId)
+                                _workerLastAckedAnyId = ev.ReplyUserdata;
                             break;
                         case MpvEventId.PropertyChange:
                             HandleProperty(ev);
@@ -639,12 +752,19 @@ namespace ScreenboxLite.Mpv
                             {
                                 ulong cid = ev.ReplyUserdata;
                                 int errCode = ev.Error;
-                                if (errCode < 0) Log.Warn("mpv 异步命令错误 #" + cid + ": " + MpvNative.ErrorString(errCode));
+                                if (cid > _workerLastAckedCmdId) _workerLastAckedCmdId = cid;
+                                if (cid > _workerLastAckedAnyId) _workerLastAckedAnyId = cid;
+                                if (errCode < 0)
+                                {
+                                    Log.Warn("mpv 异步命令错误 #" + cid + ": " + MpvNative.ErrorString(errCode));
+                                    long curStep = Interlocked.Read(ref _activeStepCmdId);
+                                    if (curStep > 0 && (ulong)curStep == cid)
+                                        Interlocked.CompareExchange(ref _activeStepCmdId, 0, curStep);
+                                }
                                 RefreshLiveStateFromWorker();
                                 Post(() =>
                                 {
                                     if (cid > LastAckedCmdId) LastAckedCmdId = cid;
-                                    Paused = _livePaused;
                                     var h = CommandReply;
                                     if (h != null) h(cid, errCode);
                                 });
@@ -656,6 +776,7 @@ namespace ScreenboxLite.Mpv
                             break;
                         case MpvEventId.EndFile:
                             {
+                                Interlocked.Exchange(ref _activeStepCmdId, 0);
                                 var ef = (MpvEventEndFile)Marshal.PtrToStructure(ev.Data, typeof(MpvEventEndFile));
                                 int reason = ef.Reason;
                                 if (reason == 4) Log.Warn("播放出错: " + MpvNative.ErrorString(ef.Error));
@@ -667,7 +788,14 @@ namespace ScreenboxLite.Mpv
                             Post(() =>
                             {
                                 TimePos = LiveTimePos;
-                                Paused = _livePaused;
+                                Raise(PlaybackRestart);
+                            });
+                            break;
+                        case MpvEventId.QueueOverflow:
+                            RefreshLiveStateFromWorker();
+                            Post(() =>
+                            {
+                                TimePos = LiveTimePos;
                                 Raise(PlaybackRestart);
                             });
                             break;
@@ -680,6 +808,10 @@ namespace ScreenboxLite.Mpv
                                 Log.Warn("mpv[" + MpvNative.FromUtf8(lm.Prefix) + "] " + (MpvNative.FromUtf8(lm.Text) ?? "").TrimEnd());
                             }
                             break;
+                    }
+                    if (Interlocked.Read(ref _activeStepCmdId) != 0)
+                    {
+                        CheckActiveStepOnWorker();
                     }
                 }
                 catch (Exception ex)
@@ -713,8 +845,21 @@ namespace ScreenboxLite.Mpv
                 case IdPause:
                     {
                         bool pausedNow = has && l != 0;
-                        _livePaused = pausedNow;
-                        Post(() => { Paused = pausedNow; Raise(PauseChanged); });
+                        _corePaused = pausedNow;
+                        // frame-step 期间 mpv 内部短暂置 pause=0 绝不污染 UI 的 Paused 状态（防止误判为“正在播放”导致拖动进度条松手后自动播放）；
+                        // 仅当无逐帧命令在途且已越过最近一次 SetPause 请求后，才同步 mpv 主动暂停（例如播到片尾 keep-open 自动暂停）。
+                        if (Interlocked.Read(ref _activeStepCmdId) == 0 && _workerLastAckedAnyId >= _lastPauseSetId)
+                        {
+                            _userPaused = pausedNow;
+                            Post(() =>
+                            {
+                                if (Interlocked.Read(ref _activeStepCmdId) == 0 && Paused != pausedNow)
+                                {
+                                    Paused = pausedNow;
+                                    Raise(PauseChanged);
+                                }
+                            });
+                        }
                     }
                     break;
                 case IdWidth:
@@ -733,7 +878,11 @@ namespace ScreenboxLite.Mpv
                     }
                     break;
                 case IdEof:
-                    Post(() => { EofReached = has && l != 0; });
+                    {
+                        bool eofNow = has && l != 0;
+                        _coreEof = eofNow;
+                        Post(() => { EofReached = eofNow; });
+                    }
                     break;
             }
         }
@@ -742,7 +891,7 @@ namespace ScreenboxLite.Mpv
         {
             if (_disposed) return;
             if (Interlocked.CompareExchange(ref _timePostQueued, 1, 0) != 0) return;
-            _ui.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+            _ui.BeginInvoke(DispatcherPriority.Normal, new Action(() =>
             {
                 Interlocked.Exchange(ref _timePostQueued, 0);
                 if (_disposed) return;

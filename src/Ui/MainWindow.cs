@@ -1008,7 +1008,7 @@ namespace ScreenboxLite.Ui
             if (_volumeText != null) _volumeText.Visibility = wide ? Visibility.Visible : Visibility.Collapsed;
             if (_volumeArea != null)
             {
-                bool showSlider = wide || (medium && !_settings.VolumeZeroLocked);
+                bool showSlider = wide || (w >= 1080 && !_settings.VolumeZeroLocked);
                 _volumeArea.Visibility = showSlider ? Visibility.Visible : Visibility.Collapsed;
             }
 

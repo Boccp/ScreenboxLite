@@ -20,18 +20,6 @@ namespace ScreenboxLite.Core
 
         public static void Init()
         {
-            try
-            {
-                Directory.CreateDirectory(Dir);
-                foreach (string f in Directory.GetFiles(Dir, "*.log"))
-                {
-                    if (File.GetLastWriteTime(f) < DateTime.Now.AddDays(-7)) File.Delete(f);
-                }
-            }
-            catch
-            {
-                // 日志目录不可用时静默降级（日志本身不能成为故障源）
-            }
             _writer = new Thread(WriterLoop) { IsBackground = true, Name = "LogWriter", Priority = ThreadPriority.BelowNormal };
             _writer.Start();
         }
@@ -63,6 +51,16 @@ namespace ScreenboxLite.Core
 
         private static void WriterLoop()
         {
+            try
+            {
+                Directory.CreateDirectory(Dir);
+                foreach (string f in Directory.GetFiles(Dir, "*.log"))
+                {
+                    if (File.GetLastWriteTime(f) < DateTime.Now.AddDays(-7)) File.Delete(f);
+                }
+            }
+            catch { }
+
             foreach (string line in Queue.GetConsumingEnumerable())
             {
                 try

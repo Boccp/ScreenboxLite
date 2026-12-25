@@ -31,7 +31,7 @@ namespace ScreenboxLite.Ui
 
         private IntPtr _mainHwnd;
         private bool _inModalDialog;
-        private bool _keyA, _keyD, _keyS, _keyE, _tildeDown;
+        private bool _keyA, _keyD, _keyS, _keyE;
         private long _lastTildeTick, _lastRTick, _lastTabTick;
         private bool _stageClickArmed;
         private POINT _stageDownPt;
@@ -232,8 +232,11 @@ namespace ScreenboxLite.Ui
         private const int WM_NCRBUTTONDBLCLK = 0x00A6;
         private const int WM_KEYDOWN = 0x0100;
         private const int WM_KEYUP = 0x0101;
+        private const int WM_CHAR = 0x0102;
         private const int WM_SYSKEYDOWN = 0x0104;
         private const int WM_SYSKEYUP = 0x0105;
+        private const int WM_SYSCHAR = 0x0106;
+        private const int WM_MENUCHAR = 0x0120;
         private const int WM_MOUSEMOVE = 0x0200;
         private const int WM_LBUTTONDOWN = 0x0201;
         private const int WM_LBUTTONUP = 0x0202;
@@ -297,8 +300,14 @@ namespace ScreenboxLite.Ui
         {
             if (handled || _inModalDialog || _mainHwnd == IntPtr.Zero) return;
             int m = msg.message;
+            // 抑制非输入态下的 WM_SYSCHAR / WM_MENUCHAR，彻底杜绝 Win32 DefWindowProc 发出连续“叮”的无效按键系统提示音
+            if ((m == WM_SYSCHAR || m == WM_MENUCHAR) && !IsTypingInJumpBox())
+            {
+                handled = true;
+                return;
+            }
             if (m != WM_KEYDOWN && m != WM_SYSKEYDOWN && m != WM_KEYUP && m != WM_SYSKEYUP) return;
-            if (msg.hwnd != _mainHwnd && !IsChild(_mainHwnd, msg.hwnd)) return;
+            // ThreadPreprocessMessage 仅处理本 UI 线程消息；不限 IsChild 以同时覆盖独立顶层护盾窗 (_shieldSource) 与历史/预览 Popup 窗口
             if (ProcessRawKeyMessage(msg.hwnd, m, msg.wParam, msg.lParam))
             {
                 handled = true;
@@ -307,6 +316,16 @@ namespace ScreenboxLite.Ui
 
         private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
         {
+            if (msg == WM_MENUCHAR)
+            {
+                handled = true;
+                return new IntPtr(1 << 16); // MNC_CLOSE：禁止系统菜单找不到快捷键时触发 MessageBeep
+            }
+            if (msg == WM_SYSCHAR && !IsTypingInJumpBox())
+            {
+                handled = true;
+                return IntPtr.Zero;
+            }
             if (msg == WM_SETFOCUS)
             {
                 if (!IsTypingInJumpBox() && hwnd != IntPtr.Zero)
@@ -458,7 +477,7 @@ namespace ScreenboxLite.Ui
 
             if (!down)
             {
-                if (isTilde) { _tildeDown = false; return true; }
+                if (isTilde) return true;
                 if (isA) { _keyA = false; OnHoldChanged(); return !typing; }
                 if (isD) { _keyD = false; OnHoldChanged(); return !typing; }
                 if (isS) { _keyS = false; return !typing; }
@@ -472,12 +491,11 @@ namespace ScreenboxLite.Ui
             bool alt = IsVkDown(VK_MENU) || (lp & (1L << 29)) != 0 || (Keyboard.Modifiers & ModifierKeys.Alt) != 0;
             if (alt) return false;
 
-            // ~ 键在任何非 Ctrl 状态下直通（包括输入时间时可一键进截图模式）
+            // ~ 键在任何非 Ctrl 状态下直通（移除易因窗口焦点/护盾切换漏接 KeyUp 而死锁的 _tildeDown 粘滞锁，直接依据硬件非连发标志 + 45ms 去抖）
             if (isTilde && !ctrl)
             {
-                if (!repeat && !_tildeDown && Debounce(ref _lastTildeTick, 45))
+                if (!repeat && Debounce(ref _lastTildeTick, 45))
                 {
-                    _tildeDown = true;
                     HandleTilde();
                 }
                 MarkRawHandled(vk);
@@ -654,15 +672,20 @@ namespace ScreenboxLite.Ui
             return false;
         }
 
+        private static long NowMs()
+        {
+            return (long)((double)Stopwatch.GetTimestamp() * 1000.0 / Stopwatch.Frequency);
+        }
+
         private void MarkRawHandled(int vk)
         {
             _lastRawHandledVk = vk;
-            _lastRawHandledTick = Environment.TickCount;
+            _lastRawHandledTick = NowMs();
         }
 
         private bool WasJustRawHandled(int vk)
         {
-            return _lastRawHandledVk == vk && Math.Abs(Environment.TickCount - _lastRawHandledTick) < 25;
+            return _lastRawHandledTick != 0 && _lastRawHandledVk == vk && Math.Abs(NowMs() - _lastRawHandledTick) < 25;
         }
 
         private static bool IsVkDown(int vk)
@@ -672,8 +695,8 @@ namespace ScreenboxLite.Ui
 
         private static bool Debounce(ref long last, int ms)
         {
-            long now = Environment.TickCount;
-            if (Math.Abs(now - last) < ms) return false;
+            long now = NowMs();
+            if (last != 0 && now >= last && (now - last) < ms) return false;
             last = now;
             return true;
         }
@@ -699,8 +722,7 @@ namespace ScreenboxLite.Ui
         private void OnPreviewKeyUp(object sender, KeyEventArgs e)
         {
             Key key = e.Key == Key.System ? e.SystemKey : (e.Key == Key.ImeProcessed ? e.ImeProcessedKey : e.Key);
-            if (key == Key.Oem3) _tildeDown = false;
-            else if (key == Key.A) { _keyA = false; OnHoldChanged(); }
+            if (key == Key.A) { _keyA = false; OnHoldChanged(); }
             else if (key == Key.D) { _keyD = false; OnHoldChanged(); }
             else if (key == Key.S) _keyS = false;
             else if (key == Key.E) _keyE = false;
@@ -708,7 +730,7 @@ namespace ScreenboxLite.Ui
 
         private void ReleaseAllHeldKeys()
         {
-            _keyA = _keyD = _keyS = _keyE = _tildeDown = false;
+            _keyA = _keyD = _keyS = _keyE = false;
             OnHoldChanged();
         }
 
@@ -1041,6 +1063,14 @@ namespace ScreenboxLite.Ui
                 case WM_XBUTTONDOWN:
                 case WM_XBUTTONUP:
                     FocusMain();
+                    handled = true;
+                    return IntPtr.Zero;
+
+                case WM_MENUCHAR:
+                    handled = true;
+                    return new IntPtr(1 << 16);
+
+                case WM_SYSCHAR:
                     handled = true;
                     return IntPtr.Zero;
 

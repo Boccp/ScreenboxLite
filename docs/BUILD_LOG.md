@@ -4,6 +4,43 @@
 
 ---
 
+## v2.0.11 构建记录（2026-12-17）
+
+### 1. 根治打开视频卡顿数秒、截图模式二次 `~` 键偶发卡住及后台无效提示音
+- **问题定位**：
+  1. **打开视频数秒无法操作**（运行日志实测 `file.open` 的 `p95` 达 `3.2~3.8 s`、峰值 `5.16 s`）：
+     - `libmpv` 原开启 `cache=yes` 流缓存且未限制 `demuxer-lavf-analyzeduration`（默认 `5 s`），打开含空数据子流的 `.ts` (`mpegts`) 或多流文件时在 `estimate_timings_from_pts` 上耗时 `3.6~5.1 s`，同时默认开启 `sub-auto` 扫描同目录全部文件及加载内封字幕触发系统字体库扫描，期间 `HasVideo` 为 `false` 无法交互；
+     - `LoadVideo` 与 `Playlist.InitStartupContext` 原在 UI 线程同步枚举目录 `FileInfo[]`、逐条 `File.Exists` 并跨进程调用 `Shell.Application` COM 查询资源管理器窗口排序，目录较大或资源管理器繁忙时直接阻塞界面数秒。
+  2. **`~` 模式进入后偶发无法通过再次按 `~` 交互（卡住一会）**：
+     - `HandleTilde` 在 `_nav.Busy`（如长 GOP 回退解码耗时 `500~1900 ms`）或抓帧在途时仅置 `_saveWhenReady=true` 而不退出截图模式，界面冻结在准星态直至后台完成（若抓帧遇坏包返回失败甚至无法自动退出）；
+     - `_tildeDown` 布尔锁在窗口焦点/护盾切换漏接 `WM_KEYUP` 时会粘滞在 `true`，吞掉下一次 `~` 按键。
+  3. **高频连续无效提示音与静音音频流占用**：
+     - 独立顶层护盾窗与 Popup 此前未被消息预处理覆盖，且未拦截 `WM_MENUCHAR / WM_SYSCHAR`，触发 Win32 `DefWindowProc` 的连续 `MessageBeep`；同时锁零/静音状态下 `mpv` 仍默认解码音轨并占用 Windows WASAPI 音频会话。
+- **修复方案**（`MpvPlayer.cs`、`Playlist.cs`、`MainWindow.Playback.cs`、`MainWindow.Screenshot.cs`、`MainWindow.Input.cs`）：
+  1. **秒开加载优化**：`cache=auto` + `demuxer-lavf-analyzeduration=0.8` + `demuxer-lavf-probesize=4M` + `sid=no / sub-auto=no / audio-file-auto=no`；`LoadVideo` 立即 `0 ms` 异步起播视频，同目录播放列表与带 300ms 熔断/4s 缓存的 `Shell.Application` 排序探测全部移入后台线程异步回填。
+  2. **二次 `~` 键 `0 ms` 立即退回交互**：移除 `_tildeDown` 粘滞锁；截图模式内再次按 `~` 时，无论是否有寻帧或抓帧在途，一律立即锁定当前归一化选框并 `0 ms` 退出截图模式恢复主界面交互，由后台队列在帧落定瞬间自动完成抓帧裁剪落盘。
+  3. **零无效提示音与静音零音频会话**：全窗口/护盾/弹出层统一拦截 `WM_MENUCHAR (MNC_CLOSE)` 与 `WM_SYSCHAR`；锁零或静音时设 `aid=no` 彻底关闭音轨解码与 WASAPI 会话（解锁且音量 `> 0` 时动态切回 `auto`）。
+  4. **跨机器拉取编译 `--self-test` 去抖竞态与兼容加固**（`MainWindow.Input.cs`、`MainWindow.cs`、`Settings.cs`、`SelfTest.cs`、`build.ps1`）：
+     - `Debounce` 由 `15.625 ms` 粗粒度 `Environment.TickCount` 升级为 `Stopwatch.GetTimestamp()` 单调高精度计时，并在 `SelfTest` 连续 `~`/`Tab` 用例间显式跨过去抖窗口，根治「二次进入 `~` 截图模式」因同步秒退仅隔 `~31 ms < 45 ms` 被去抖吞键导致的随机自检失败（退出码 `1`）；
+     - `--self-test` 启用 `Settings.SelfTestMode` 内存隔离（既不受本机 `settings.cfg` 已解锁音量状态污染，也不回写覆盖用户配置），同时将解锁状态下的底栏音量条展开阈值由 `980 px` 提升至 `1080 px`，消除 `980~1055 px` 窄窗挤压定点跳转框问题；
+     - 兼容后台/非抢焦会话（系统 `ForegroundLockTimeout` 拦截时不误判 `GetFocus`），并在 `build.ps1` 中捕获 UTF-8 标准输出直接回显具体失败项。
+
+---
+
+## v2.0.10 构建记录（2026-12-17）
+
+### 1. 根治滚轮逐帧卡死数秒无响应及未播放自动跑帧问题
+- **问题根因（经本机运行日志 `20261217.log` 实证复现）**：
+  1. **`frame-step` 属性合并导致 `StepForward` 卡死 `5000 ms`**：`v2.0.8` 异步化改造后，`CommandReply` 在 `libmpv` 刚启动 `frame-step`、内部临时将 `pause` 置为 `0` 的瞬间拉取状态把 `_livePaused` 改写为 `false`；而数毫秒后 `frame-step` 播完单帧自动把 `pause` 归位为 `1` 时，因首尾观察值均为 `1`，`libmpv` 属性观察器将其合并而不再派发 `IdPause` 事件，导致 `EventLoop` 在 `mpv_wait_event(-1)` 上无限休眠，`FrameNavigator` 卡在 `Op.StepForward` 苦等 **`5` 秒超时兜底**（日志多次记录 `[WARN] 导航操作超时兜底: StepForward`），期间滚轮完全失灵。
+  2. **积压步数与 `12x` 突发步进造成「没播放却像在自动播放」**：5 秒卡死期间用户滚动滚轮产生的步数全部积攒在 `_pendingFrames`（上限高达 `60` 帧），超时解封瞬间触发 `StepMode.Turbo`（`speed=12.0` + `frame-step N`）在屏幕上连续快进播放数十帧（并引发 `[WARN] mpv[cplayer] Audio/Video desynchronisation detected!`）；同时 `CommandReply` 将 UI 的 `Paused` 污染为 `false`，导致暂停态下点击/拖动时间轴松手后误判为原处于播放态而自动恢复连续播放。
+  3. **损坏 `.ts` (`mpegts`) 流警告刷屏**：`mpv_request_log_messages("warn")` 在遇到含损坏包的 `.ts` 录播文件时每秒涌入数百条 `Packet corrupt` 事件，挤压 `libmpv` 事件环。
+- **修复方案**（`src/Mpv/MpvPlayer.cs`、`src/Ui/FrameNavigator.cs`）：
+  1. **后台 `8 ms` 步进完成复核与 `Paused` 状态严格隔离**：在 `frame-step` 在途期间将后台事件循环 `mpv_wait_event` 唤醒粒度切至 `8 ms`（空闲与常规播放仍保持 `-1` 零轮询开销），一旦确认命令已应答且内核 `pause=1` 或 `eof=1` 立即触发 `StepCompleted`；彻底隔离内核瞬态 `_corePaused` 与用户播放态 `Paused`，杜绝步进污染 `Paused`。
+  2. **取消 `12x` Turbo 连续跑帧，连滚 `≥ 3` 帧直接单飞精确跳转**：移除 `StepMode.Turbo` 倍速篡改，`MaxForwardPlaySteps` 由 `60` 收紧为 `2`（`1~2` 帧走原生单帧步进，`3` 帧及以上连滚直接合并为单次 `hr-seek-framedrop` 精确跳转一步落定）；`StepForward` 超时兜底从 `5000 ms` 收紧至 `350 ms` 并在超时时强制发送 `pause=true` 截停；`mpv` 日志订阅级别上调至 `error` 并处理 `QueueOverflow`。
+  3. **多帧视频滚轮回归自检**（`src/SelfTest.cs`）：在 `--self-test` 中内置生成无声 `48` 帧 `25fps` RGB24 `.avi` 测试流，自动化校验连续 `10` 次单帧步进零超时、`Paused` 状态零污染、突发连滚一步落定及落定后画面静止零跑帧。
+
+---
+
 ## v2.0.9 构建记录（2026-12-05）
 
 ### 1. 界面克制度、几何同心度与安装器视觉统一

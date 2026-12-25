@@ -33,6 +33,9 @@ namespace ScreenboxLite
 
             if (args.Length > 0 && args[0] == "--self-test")
             {
+                try { Console.OutputEncoding = System.Text.Encoding.UTF8; }
+                catch { }
+                Settings.SelfTestMode = true;
                 EnsureLibmpv(true);
                 int code = SelfTest.Run();
                 Log.Flush();
@@ -40,6 +43,9 @@ namespace ScreenboxLite
             }
             if (args.Length >= 2 && args[0] == "--self-test-ui")
             {
+                try { Console.OutputEncoding = System.Text.Encoding.UTF8; }
+                catch { }
+                Settings.SelfTestMode = true;
                 if (!EnsureLibmpv(true)) return 2;
                 int code = SelfTest.RunWithVideo(args[1]);
                 Log.Flush();
@@ -54,7 +60,7 @@ namespace ScreenboxLite
             }
 
             if (!EnsureLibmpv(false)) return 2;
-            PreferHighPerformanceGpu();
+            System.Threading.ThreadPool.QueueUserWorkItem(_ => PreferHighPerformanceGpu());
             string stepMode = Environment.GetEnvironmentVariable("SCREENBOX_STEP_MODE");
             Mpv.MpvPlayer.StepMode sm;
             if (!string.IsNullOrEmpty(stepMode) && Enum.TryParse(stepMode, true, out sm)) Mpv.MpvPlayer.ForwardStepMode = sm;

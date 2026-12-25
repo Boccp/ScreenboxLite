@@ -35,63 +35,97 @@ namespace ScreenboxLite.Core
             return VideoExtensions.Contains(Path.GetExtension(path) ?? "");
         }
 
+        private static readonly object _sync = new object();
         private static string _dshStartupDir;
+        private static string _dshPlaylistFilePath;
         private static List<string> _dshExplicitPlaylist;
+        private static bool _dshExplicitLoaded;
         private static string _cachedDir;
         private static string _cachedSortSpec;
+        private static string _lastExplorerProbeDir;
+        private static string _lastExplorerProbeSpec;
+        private static long _lastExplorerProbeTick;
+        private static long _explorerSlowBackoffUntilTick;
 
-        /// <summary>记录启动时的初始视频上下文（用于绑定素材库传入的排序或显式列表）。</summary>
+        /// <summary>记录启动时的初始视频上下文（仅轻量记录路径与环境变量，绝不在 UI 启动关键路径同步逐条扫盘校验）。</summary>
         public static void InitStartupContext(string startupFile)
         {
-            _dshStartupDir = null;
-            _dshExplicitPlaylist = null;
-
-            if (!string.IsNullOrWhiteSpace(startupFile))
+            lock (_sync)
             {
-                try
-                {
-                    string full = Path.GetFullPath(startupFile);
-                    _dshStartupDir = NormalizeDir(Path.GetDirectoryName(full));
-                }
-                catch
-                {
-                }
-            }
+                _dshStartupDir = null;
+                _dshExplicitPlaylist = null;
+                _dshExplicitLoaded = false;
 
-            string listFile = Environment.GetEnvironmentVariable("DSH_GALLERY_PLAYLIST_FILE");
-            if (!string.IsNullOrWhiteSpace(listFile))
-            {
-                try
+                if (!string.IsNullOrWhiteSpace(startupFile))
                 {
-                    string cleanPath = listFile.Trim();
-                    if (File.Exists(cleanPath))
+                    try
                     {
-                        var list = new List<string>();
-                        foreach (string raw in File.ReadAllLines(cleanPath, System.Text.Encoding.UTF8))
-                        {
-                            string p = (raw ?? "").Trim();
-                            if (p.Length > 0 && File.Exists(p)) list.Add(Path.GetFullPath(p));
-                        }
-                        if (list.Count > 0) _dshExplicitPlaylist = list;
+                        string full = Path.GetFullPath(startupFile);
+                        _dshStartupDir = NormalizeDir(Path.GetDirectoryName(full));
+                    }
+                    catch
+                    {
                     }
                 }
-                catch (Exception ex)
-                {
-                    Log.Debug("读取素材库播放列表失败: " + ex.Message);
-                }
+
+                string listFile = Environment.GetEnvironmentVariable("DSH_GALLERY_PLAYLIST_FILE");
+                _dshPlaylistFilePath = string.IsNullOrWhiteSpace(listFile) ? null : listFile.Trim();
             }
         }
 
-        /// <summary>获取给定视频文件所属的上下集列表（优先使用素材库传入的显式列表或排序）。</summary>
+        private static List<string> EnsureExplicitPlaylistLoaded()
+        {
+            lock (_sync)
+            {
+                if (_dshExplicitLoaded) return _dshExplicitPlaylist;
+                _dshExplicitLoaded = true;
+                string cleanPath = _dshPlaylistFilePath;
+                if (!string.IsNullOrEmpty(cleanPath))
+                {
+                    try
+                    {
+                        if (File.Exists(cleanPath))
+                        {
+                            var list = new List<string>();
+                            foreach (string raw in File.ReadAllLines(cleanPath, System.Text.Encoding.UTF8))
+                            {
+                                string p = (raw ?? "").Trim();
+                                if (p.Length > 0)
+                                {
+                                    try { list.Add(Path.GetFullPath(p)); } catch { }
+                                }
+                            }
+                            if (list.Count > 0) _dshExplicitPlaylist = list;
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Debug("读取素材库播放列表失败: " + ex.Message);
+                    }
+                }
+                return _dshExplicitPlaylist;
+            }
+        }
+
+        /// <summary>获取给定视频文件所属的上下集列表（可在后台线程安全调用，优先使用素材库传入的显式列表或排序）。</summary>
         public static List<string> GetPlaylistForVideo(string fullVideoPath)
         {
-            if (_dshExplicitPlaylist != null && _dshExplicitPlaylist.Count > 0 && !string.IsNullOrEmpty(fullVideoPath))
+            List<string> explicitList = EnsureExplicitPlaylistLoaded();
+            if (explicitList != null && explicitList.Count > 0 && !string.IsNullOrEmpty(fullVideoPath))
             {
-                int idx = _dshExplicitPlaylist.FindIndex(p => string.Equals(p, fullVideoPath, StringComparison.OrdinalIgnoreCase));
+                int idx = explicitList.FindIndex(p => string.Equals(p, fullVideoPath, StringComparison.OrdinalIgnoreCase));
                 if (idx >= 0)
                 {
-                    List<string> alive = _dshExplicitPlaylist.Where(File.Exists).ToList();
-                    if (alive.Count > 0) return alive;
+                    // 仅对少量列表做全量存在性过滤；超大列表直接采信并在切集时按需跳过已删项，避免数千次同步 stat 卡顿
+                    if (explicitList.Count <= 128)
+                    {
+                        List<string> alive = explicitList.Where(File.Exists).ToList();
+                        if (alive.Count > 0) return alive;
+                    }
+                    else
+                    {
+                        return new List<string>(explicitList);
+                    }
                 }
             }
 
@@ -105,39 +139,67 @@ namespace ScreenboxLite.Core
 
         public static List<string> GetSortedFolderVideos(string dir)
         {
-            List<FileInfo> files = new DirectoryInfo(dir).GetFiles().Where(f => VideoExtensions.Contains(f.Extension)).ToList();
             string normDir = NormalizeDir(dir);
+            string startupDir;
+            lock (_sync)
+            {
+                startupDir = _dshStartupDir;
+            }
 
             string spec = null;
 
             // 优先级 1：如果从 DSH 素材库管理器打开（且处于启动目录或未限定启动目录），优先使用素材库排序
             string dshEnv = Environment.GetEnvironmentVariable("DSH_GALLERY_SORT_SPEC");
             if (!string.IsNullOrWhiteSpace(dshEnv) &&
-                (_dshStartupDir == null || string.Equals(normDir, _dshStartupDir, StringComparison.OrdinalIgnoreCase)))
+                (startupDir == null || string.Equals(normDir, startupDir, StringComparison.OrdinalIgnoreCase)))
             {
                 spec = dshEnv.Trim();
             }
 
-            // 优先级 2：未命中素材库排序时，尝试跟随当前已打开的 Windows 资源管理器窗口排序
+            // 优先级 2：未命中素材库排序时，尝试跟随当前已打开的 Windows 资源管理器窗口排序（带 4s 缓存与慢响应熔断）
             if (string.IsNullOrWhiteSpace(spec))
             {
                 spec = TryDetectExplorerSortColumns(normDir);
             }
 
-            if (!string.IsNullOrWhiteSpace(spec))
+            lock (_sync)
             {
-                _cachedDir = normDir;
-                _cachedSortSpec = spec;
-            }
-            else if (string.Equals(_cachedDir, normDir, StringComparison.OrdinalIgnoreCase))
-            {
-                spec = _cachedSortSpec;
+                if (!string.IsNullOrWhiteSpace(spec))
+                {
+                    _cachedDir = normDir;
+                    _cachedSortSpec = spec;
+                }
+                else if (string.Equals(_cachedDir, normDir, StringComparison.OrdinalIgnoreCase))
+                {
+                    spec = _cachedSortSpec;
+                }
             }
 
-            // 优先级 3：兜底使用自然文件名升序
+            // 优先级 3：兜底使用自然文件名升序（仅按名称或扩展名排序时免去全目录 FileInfo 元数据读取）
             string prop;
             bool desc;
             ParseSortSpec(spec, out prop, out desc);
+
+            bool needFileStat = Has(prop, "DateCreated") || Has(prop, "DateModified") || Has(prop, "System.Date") ||
+                                Has(prop, "DateAccessed") || Has(prop, "Size");
+            if (!needFileStat)
+            {
+                List<string> fastPaths = Directory.EnumerateFiles(dir)
+                    .Where(p => VideoExtensions.Contains(Path.GetExtension(p) ?? ""))
+                    .ToList();
+                if (Has(prop, "ItemType") || Has(prop, "FileExtension"))
+                {
+                    var byExt = desc
+                        ? fastPaths.OrderByDescending(p => (Path.GetExtension(p) ?? "").ToLowerInvariant())
+                        : fastPaths.OrderBy(p => (Path.GetExtension(p) ?? "").ToLowerInvariant());
+                    return byExt.ThenBy(p => Path.GetFileName(p), NaturalComparer.Instance).ToList();
+                }
+                return (desc
+                    ? fastPaths.OrderByDescending(p => Path.GetFileName(p), NaturalComparer.Instance)
+                    : fastPaths.OrderBy(p => Path.GetFileName(p), NaturalComparer.Instance)).ToList();
+            }
+
+            List<FileInfo> files = new DirectoryInfo(dir).GetFiles().Where(f => VideoExtensions.Contains(f.Extension)).ToList();
             return Order(files, prop, desc).Select(f => f.FullName).ToList();
         }
 
@@ -190,10 +252,23 @@ namespace ScreenboxLite.Core
             catch (ArgumentException) { return path.Trim().TrimEnd('\\', '/'); }
         }
 
-        /// <summary>通过 Shell.Application 读取资源管理器窗口当前的排序列（目录未打开则返回 null）。</summary>
+        /// <summary>通过 Shell.Application 读取资源管理器窗口当前的排序列（带缓存与慢 RPC 熔断，绝不拖慢打开速度）。</summary>
         private static string TryDetectExplorerSortColumns(string normTarget)
         {
             if (string.IsNullOrEmpty(normTarget)) return null;
+            long nowTick = Environment.TickCount;
+            lock (_sync)
+            {
+                if (nowTick < _explorerSlowBackoffUntilTick) return null;
+                if (string.Equals(_lastExplorerProbeDir, normTarget, StringComparison.OrdinalIgnoreCase) &&
+                    Math.Abs(nowTick - _lastExplorerProbeTick) < 4000)
+                {
+                    return _lastExplorerProbeSpec;
+                }
+            }
+
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            string found = null;
             try
             {
                 Type shellType = Type.GetTypeFromProgID("Shell.Application");
@@ -204,6 +279,7 @@ namespace ScreenboxLite.Core
                 int count = Convert.ToInt32(Invoke(windows, "Count", BindingFlags.GetProperty));
                 for (int i = 0; i < count; i++)
                 {
+                    if (sw.ElapsedMilliseconds > 300) break;
                     try
                     {
                         object win = Invoke(windows, "Item", BindingFlags.InvokeMethod, i);
@@ -213,7 +289,7 @@ namespace ScreenboxLite.Core
                         string path = self == null ? null : Invoke(self, "Path", BindingFlags.GetProperty) as string;
                         if (!string.Equals(NormalizeDir(path), normTarget, StringComparison.OrdinalIgnoreCase)) continue;
                         string cols = Invoke(doc, "SortColumns", BindingFlags.GetProperty) as string;
-                        if (!string.IsNullOrWhiteSpace(cols)) return cols.Trim();
+                        if (!string.IsNullOrWhiteSpace(cols)) { found = cols.Trim(); break; }
                     }
                     catch (Exception)
                     {
@@ -225,7 +301,20 @@ namespace ScreenboxLite.Core
             {
                 Log.Debug("读取资源管理器排序失败: " + ex.Message);
             }
-            return null;
+            finally
+            {
+                lock (_sync)
+                {
+                    _lastExplorerProbeDir = normTarget;
+                    _lastExplorerProbeSpec = found;
+                    _lastExplorerProbeTick = Environment.TickCount;
+                    if (sw.ElapsedMilliseconds > 300)
+                    {
+                        _explorerSlowBackoffUntilTick = Environment.TickCount + 30000;
+                    }
+                }
+            }
+            return found;
         }
 
         private static object Invoke(object target, string name, BindingFlags flags, params object[] args)

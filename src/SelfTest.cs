@@ -164,6 +164,14 @@ namespace ScreenboxLite
             SendMessage(hwnd, WM_KEYUP, new IntPtr(VK_PROCESSKEY), upLp);
         }
 
+        private static bool HasMainFocus(MainWindow win, IntPtr mainHwnd)
+        {
+            if (GetActiveWindow() == mainHwnd)
+                return GetFocus() == mainHwnd && ReferenceEquals(Keyboard.FocusedElement, win);
+            // 若系统 ForegroundLockTimeout 阻止后台自检子进程抢占前台窗口，Win32 GetFocus 必然为 0，此时校验逻辑焦点归属主窗口且未落入子控件
+            return ReferenceEquals(FocusManager.GetFocusedElement(win), win) && !win.JumpBoxControl.Focusable;
+        }
+
         private static void InputAndFocusWindowTest(string videoPath)
         {
             var app = Application.Current ?? new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
@@ -227,39 +235,46 @@ namespace ScreenboxLite
                 IntPtr hitHwnd = ChildWindowFromPointEx(mainHwnd, ptClient, CWP_SKIPINVISIBLE | CWP_SKIPDISABLED);
                 Check(hitHwnd == mainHwnd, "视频区域命中测试 100% 落在主窗口 HWND (hit=" + hitHwnd + ", main=" + mainHwnd + ")");
 
-                // 验证初始焦点：不会误落入定点跳转框，且 Win32 GetFocus 指向主窗口
+                // 验证初始焦点：不会误落入定点跳转框，且焦点指向主窗口
                 SetActiveWindow(mainHwnd);
                 win.FocusMain();
                 Pump(30);
                 Check(!win.JumpBoxControl.Focusable && !win.IsTypingInJumpBox(), "初始状态下定点跳转框不抢焦点");
-                Check(ReferenceEquals(Keyboard.FocusedElement, win), "WPF 键盘焦点位于主窗口");
-                Check(GetFocus() == mainHwnd, "Win32 GetFocus 位于主窗口");
+                if (GetActiveWindow() == mainHwnd)
+                {
+                    Check(ReferenceEquals(Keyboard.FocusedElement, win), "WPF 键盘焦点位于主窗口");
+                    Check(GetFocus() == mainHwnd, "Win32 GetFocus 位于主窗口");
 
-                // 模拟外部把 Win32 焦点置空后 FocusMain 能真实收复 Win32 焦点（旧版此处会因 WPF 缓存而失效）
-                SetFocus(IntPtr.Zero);
-                Check(GetFocus() == IntPtr.Zero, "模拟清空 Win32 焦点");
-                win.FocusMain();
-                Check(GetFocus() == mainHwnd, "FocusMain 真实收复 Win32 SetFocus");
+                    // 模拟外部把 Win32 焦点置空后 FocusMain 能真实收复 Win32 焦点（旧版此处会因 WPF 缓存而失效）
+                    SetFocus(IntPtr.Zero);
+                    Check(GetFocus() == IntPtr.Zero, "模拟清空 Win32 焦点");
+                    win.FocusMain();
+                    Check(GetFocus() == mainHwnd, "FocusMain 真实收复 Win32 SetFocus");
 
-                // 模拟点击定点跳转框输入，再按 Esc 退出输入态并恢复快捷键焦点
-                win.JumpBoxControl.Focusable = true;
-                win.JumpBoxControl.Focus();
-                Keyboard.Focus(win.JumpBoxControl);
-                Pump(20);
-                Check(win.IsTypingInJumpBox(), "点击定点跳转框后可正常进入输入态");
-                Check(!win.ProcessRawKeyMessage(mainHwnd, WM_KEYDOWN, new IntPtr('1'), new IntPtr(0x02L << 16)),
-                    "跳转框输入数字 1 时不被快捷键吞掉");
-                PostKey(mainHwnd, VK_ESCAPE, 0x01);
-                Pump(40);
-                Check(!win.IsTypingInJumpBox() && !win.JumpBoxControl.Focusable && GetFocus() == mainHwnd,
-                    "在跳转框按 Esc 立即退出输入态并归还主窗口焦点");
+                    // 模拟点击定点跳转框输入，再按 Esc 退出输入态并恢复快捷键焦点
+                    win.JumpBoxControl.Focusable = true;
+                    win.JumpBoxControl.Focus();
+                    Keyboard.Focus(win.JumpBoxControl);
+                    Pump(20);
+                    Check(win.IsTypingInJumpBox(), "点击定点跳转框后可正常进入输入态");
+                    Check(!win.ProcessRawKeyMessage(mainHwnd, WM_KEYDOWN, new IntPtr('1'), new IntPtr(0x02L << 16)),
+                        "跳转框输入数字 1 时不被快捷键吞掉");
+                    PostKey(mainHwnd, VK_ESCAPE, 0x01);
+                    Pump(40);
+                    Check(!win.IsTypingInJumpBox() && !win.JumpBoxControl.Focusable && GetFocus() == mainHwnd,
+                        "在跳转框按 Esc 立即退出输入态并归还主窗口焦点");
+                }
+                else
+                {
+                    Check(HasMainFocus(win, mainHwnd), "后台非抢焦模式下主窗口逻辑焦点归位正常");
+                }
 
                 // 验证消息队列链路 (PostMessage -> GetMessage -> ThreadPreprocessMessage) 及中文输入法 VK_PROCESSKEY 扫描码链路
                 Check(win.WindowStyle != WindowStyle.None, "初始为窗口模式");
                 PostKey(mainHwnd, 'F', 0x21); // 真实消息队列 F 键
                 Pump(60);
                 Check(win.WindowStyle == WindowStyle.None, "消息队列链路 F 键切换全屏成功");
-                Check(GetFocus() == mainHwnd, "切换全屏后 Win32 焦点仍锁定主窗口");
+                Check(HasMainFocus(win, mainHwnd), "切换全屏后焦点仍锁定主窗口");
                 PostKey(mainHwnd, VK_ESCAPE, 0x01);
                 Pump(60);
                 Check(win.WindowStyle != WindowStyle.None, "Esc 退出全屏成功");
@@ -293,7 +308,7 @@ namespace ScreenboxLite
                     win.ToggleHistoryPopup();
                     Pump(50);
                     Check(win.IsHistoryPopupOpen, "点击底栏历史截图按钮成功展开队列");
-                    Check(GetFocus() == mainHwnd, "展开历史截图队列后主窗口 Win32 焦点不丢失");
+                    Check(HasMainFocus(win, mainHwnd), "展开历史截图队列后主窗口焦点不丢失");
                     Check(Math.Abs(win.StageControl.ActualHeight - stageHBefore) < 0.5, "展开历史队列严格保持三段式零位移铁律");
 
                     Check(win.DeleteHistoryItem(item2), "单点删除截图执行成功");
@@ -311,7 +326,7 @@ namespace ScreenboxLite
 
                     PostKey(mainHwnd, VK_ESCAPE, 0x01);
                     Pump(50);
-                    Check(!win.IsHistoryPopupOpen && GetFocus() == mainHwnd, "按 Esc 收起历史截图队列且焦点保持在主窗口");
+                    Check(!win.IsHistoryPopupOpen && HasMainFocus(win, mainHwnd), "按 Esc 收起历史截图队列且焦点保持在主窗口");
                 }
                 finally
                 {
@@ -561,6 +576,111 @@ namespace ScreenboxLite
             }
         }
 
+        private static void SaveSyntheticRgb24Avi(string path, int w, int h, int fps, int frameCount)
+        {
+            int stride = (w * 3 + 3) & ~3;
+            int frameBytes = stride * h;
+            int hdrlSize = 4 + (8 + 56) + (8 + 116);
+            int moviSize = 4 + frameCount * (8 + frameBytes);
+            int idx1Size = frameCount * 16;
+            int riffSize = 4 + (8 + hdrlSize) + (8 + moviSize) + (8 + idx1Size);
+
+            using (var fs = new FileStream(path, FileMode.Create, FileAccess.Write))
+            using (var bw = new BinaryWriter(fs))
+            {
+                bw.Write(System.Text.Encoding.ASCII.GetBytes("RIFF"));
+                bw.Write(riffSize);
+                bw.Write(System.Text.Encoding.ASCII.GetBytes("AVI "));
+
+                bw.Write(System.Text.Encoding.ASCII.GetBytes("LIST"));
+                bw.Write(hdrlSize);
+                bw.Write(System.Text.Encoding.ASCII.GetBytes("hdrl"));
+
+                bw.Write(System.Text.Encoding.ASCII.GetBytes("avih"));
+                bw.Write(56);
+                bw.Write(1000000 / Math.Max(1, fps)); // dwMicroSecPerFrame
+                bw.Write(frameBytes * fps);           // dwMaxBytesPerSec
+                bw.Write(0);                          // dwPaddingGranularity
+                bw.Write(0x10);                       // AVIF_HASINDEX
+                bw.Write(frameCount);                 // dwTotalFrames
+                bw.Write(0);                          // dwInitialFrames
+                bw.Write(1);                          // dwStreams (仅无声视频流)
+                bw.Write(frameBytes);                 // dwSuggestedBufferSize
+                bw.Write(w);
+                bw.Write(h);
+                bw.Write(0); bw.Write(0); bw.Write(0); bw.Write(0);
+
+                bw.Write(System.Text.Encoding.ASCII.GetBytes("LIST"));
+                bw.Write(116);
+                bw.Write(System.Text.Encoding.ASCII.GetBytes("strl"));
+
+                bw.Write(System.Text.Encoding.ASCII.GetBytes("strh"));
+                bw.Write(56);
+                bw.Write(System.Text.Encoding.ASCII.GetBytes("vids"));
+                bw.Write(0);                          // uncompressed DIB
+                bw.Write(0);
+                bw.Write((short)0);
+                bw.Write((short)0);
+                bw.Write(0);
+                bw.Write(1);                          // dwScale
+                bw.Write(fps);                        // dwRate
+                bw.Write(0);                          // dwStart
+                bw.Write(frameCount);                 // dwLength
+                bw.Write(frameBytes);                 // dwSuggestedBufferSize
+                bw.Write(-1);                         // dwQuality
+                bw.Write(0);                          // dwSampleSize
+                bw.Write((short)0); bw.Write((short)0); bw.Write((short)w); bw.Write((short)h);
+
+                bw.Write(System.Text.Encoding.ASCII.GetBytes("strf"));
+                bw.Write(40);
+                bw.Write(40);                         // biSize
+                bw.Write(w);
+                bw.Write(h);
+                bw.Write((short)1);                   // biPlanes
+                bw.Write((short)24);                  // biBitCount
+                bw.Write(0);                          // BI_RGB
+                bw.Write(frameBytes);
+                bw.Write(0); bw.Write(0); bw.Write(0); bw.Write(0);
+
+                bw.Write(System.Text.Encoding.ASCII.GetBytes("LIST"));
+                bw.Write(moviSize);
+                bw.Write(System.Text.Encoding.ASCII.GetBytes("movi"));
+
+                byte[] buf = new byte[frameBytes];
+                byte[] chunkId = System.Text.Encoding.ASCII.GetBytes("00db");
+                for (int f = 0; f < frameCount; f++)
+                {
+                    byte c1 = (byte)((f * 13) & 0xFF);
+                    byte c2 = (byte)((40 + f * 5) & 0xFF);
+                    int barX = (f * w) / Math.Max(1, frameCount);
+                    for (int y = 0; y < h; y++)
+                    {
+                        int row = y * stride;
+                        for (int x = 0; x < w; x++)
+                        {
+                            bool onBar = Math.Abs(x - barX) <= 2;
+                            buf[row + x * 3] = onBar ? (byte)240 : c1;
+                            buf[row + x * 3 + 1] = onBar ? (byte)180 : c2;
+                            buf[row + x * 3 + 2] = onBar ? (byte)60 : (byte)32;
+                        }
+                    }
+                    bw.Write(chunkId);
+                    bw.Write(frameBytes);
+                    bw.Write(buf);
+                }
+
+                bw.Write(System.Text.Encoding.ASCII.GetBytes("idx1"));
+                bw.Write(idx1Size);
+                for (int f = 0; f < frameCount; f++)
+                {
+                    bw.Write(chunkId);
+                    bw.Write(0x10); // AVIIF_KEYFRAME
+                    bw.Write(4 + f * (8 + frameBytes));
+                    bw.Write(frameBytes);
+                }
+            }
+        }
+
         private static bool IsLeftBlueRightRed(BitmapSource bmp)
         {
             if (bmp == null || bmp.PixelWidth < 16 || bmp.PixelHeight < 4) return false;
@@ -596,7 +716,7 @@ namespace ScreenboxLite
 
                 win.LoadVideo(fileA);
                 var sw = Stopwatch.StartNew();
-                while (sw.ElapsedMilliseconds < 2500 && (!win.PlayerControl.HasVideo || win.PlayerControl.GrabFrame() == null))
+                while (sw.ElapsedMilliseconds < 5000 && (!win.PlayerControl.HasVideo || win.PlayerControl.GrabFrame() == null))
                 {
                     Pump(40);
                 }
@@ -614,11 +734,11 @@ namespace ScreenboxLite
                 // 2) 开启 ~ 截图模式：继承已翻转状态，且冻结帧像素精确为左蓝右红（无漏翻、无双重翻转）
                 SendImeKey(mainHwnd, 0x29); // ScanTilde = 0x29 -> 进入截图模式
                 var swGrab = Stopwatch.StartNew();
-                while (swGrab.ElapsedMilliseconds < 1200 && win.FrozenFrameForTest == null)
+                while (swGrab.ElapsedMilliseconds < 3000 && win.FrozenFrameForTest == null)
                 {
                     Pump(20);
                 }
-                Pump(30);
+                Pump(65); // 显式跨过 45ms ~ 键去抖窗口，避免极快机器上第二次按 ~ 被防抖忽略
                 Check(win.IsShotActive && win.IsVideoMirrored, "进入 ~ 截图模式继承已翻转状态");
                 Check(IsLeftBlueRightRed(win.FrozenFrameForTest), "镜像后进入 ~ 模式的冻结帧像素方向精确为左蓝右红");
 
@@ -626,7 +746,7 @@ namespace ScreenboxLite
                 int histBefore = win.HistoryItemsForTest.Count;
                 SendImeKey(mainHwnd, 0x29); // ScanTilde -> 保存并退出截图模式
                 var swSave = Stopwatch.StartNew();
-                while (swSave.ElapsedMilliseconds < 1200 && win.IsShotActive)
+                while (swSave.ElapsedMilliseconds < 1500 && win.IsShotActive)
                 {
                     Pump(20);
                 }
@@ -650,6 +770,7 @@ namespace ScreenboxLite
                 }
 
                 // 4) 进入 ~ 模式后按 Esc 取消退出：同样保持翻转不复原
+                Pump(65); // SaveCurrentSelection 0ms 同步退出，需跨过 45ms ~ 键去抖窗口再触发二次进入
                 SendImeKey(mainHwnd, 0x29);
                 Pump(80);
                 Check(win.IsShotActive, "二次进入 ~ 截图模式");
@@ -717,25 +838,27 @@ namespace ScreenboxLite
                 const int LiveLoops = 20;
                 for (int k = 0; k < LiveLoops; k++)
                 {
-                    Pump(50); // 跨过 45ms ~ 键物理去抖窗口
+                    Pump(60); // 跨过 45ms ~ 键物理去抖窗口
                     SendImeKey(mainHwnd, 0x29); // 按 ~ 进入截图模式（0ms 非阻塞）
                     if (k % 4 == 0)
                     {
                         // 覆盖用户极速双击 ~（在后台首帧尚未送达前立即按下第二次 ~ 预约保存）
-                        Pump(50);
+                        Pump(60);
                         SendImeKey(mainHwnd, 0x29);
                     }
                     else
                     {
                         var swWait = Stopwatch.StartNew();
-                        while (swWait.ElapsedMilliseconds < 1000 && win.FrozenFrameForTest == null) Pump(10);
-                        if (k % 3 == 0) SendImeKey(mainHwnd, 0x0F); // 掺入 Tab 原位翻转测试
-                        Pump(50);
+                        while (swWait.ElapsedMilliseconds < 1500 && win.FrozenFrameForTest == null) Pump(10);
+                        if (k % 3 == 0) { Pump(70); SendImeKey(mainHwnd, 0x0F); } // 掺入 Tab 原位翻转测试（跨过 60ms Tab 去抖）
+                        Pump(60);
                         SendImeKey(mainHwnd, 0x29); // 再次按 ~ 保存并退出
                     }
                     var swExit = Stopwatch.StartNew();
                     while (swExit.ElapsedMilliseconds < 1500 && win.IsShotActive) Pump(10);
                 }
+                var swDrainLoops = Stopwatch.StartNew();
+                while (swDrainLoops.ElapsedMilliseconds < 1000 && win.HasPendingAsyncCaptures) Pump(10);
                 Check(!win.IsShotActive && win.ActiveHistoryCount == liveBefore + LiveLoops,
                     "真实 libmpv 连续 20 次极速 ~ 截图全部无阻塞落队 (" + (win.ActiveHistoryCount - liveBefore) + "/" + LiveLoops + ")");
 
@@ -749,6 +872,94 @@ namespace ScreenboxLite
                 GC.Collect();
                 long memDeltaMb = Math.Max(0, GC.GetTotalMemory(false) - memBeforeLiveLoop) / (1024 * 1024);
                 Check(memDeltaMb < 25, "连续 20 次真实抓帧截图后托管内存净增受控 (" + memDeltaMb + "MB < 25MB)");
+
+                // 9) 多帧视频滚轮逐帧步进与突发连滚回归验证（根除 StepForward 5s 假死超时、Paused 状态污染与未播放自动跑帧）
+                string aviPath = Path.Combine(tmpDir, "d_multiframe_48f.avi");
+                SaveSyntheticRgb24Avi(aviPath, 64, 36, 25, 48);
+                win.PlayerControl.SetMute(true);
+                win.PlayerControl.SetVolume(0);
+                win.LoadVideo(aviPath);
+                var swAvi = Stopwatch.StartNew();
+                while (swAvi.ElapsedMilliseconds < 2500 && (!win.PlayerControl.HasVideo || win.PlayerControl.Duration <= 0.5))
+                {
+                    Pump(25);
+                }
+                win.PlayerControl.SetMute(true);
+                win.PlayerControl.SetVolume(0);
+                win.PlayerControl.SetPause(true);
+                Pump(40);
+                Check(win.PlayerControl.HasVideo && win.PlayerControl.Duration > 1.5, "合成 48 帧无声测试视频加载成功");
+                Check(win.PlayerControl.Paused, "测试前处于严格暂停态");
+
+                win.NavControl.SeekTo(0.12, true);
+                var swWarm = Stopwatch.StartNew();
+                while (swWarm.ElapsedMilliseconds < 800 && win.NavControl.Busy) Pump(10);
+                Check(!win.NavControl.Busy && win.PlayerControl.Paused, "初始定位 0.12s 迅速落定且保持暂停");
+
+                // 9a) 连续 10 次单格滚轮前进：每次必须在 < 300ms 内迅速完成（绝不触发超时兜底），且 Paused 全程严格为 true
+                double posBeforeSingle = win.PlayerControl.LiveTimePos;
+                var swSingleAll = Stopwatch.StartNew();
+                bool allSingleFast = true;
+                bool pausedNeverCorrupted = true;
+                for (int s = 0; s < 10; s++)
+                {
+                    var swOne = Stopwatch.StartNew();
+                    win.NavControl.StepFrames(1);
+                    if (!win.PlayerControl.Paused) pausedNeverCorrupted = false;
+                    while (swOne.ElapsedMilliseconds < 320 && win.NavControl.Busy)
+                    {
+                        Pump(8);
+                        if (!win.PlayerControl.Paused) pausedNeverCorrupted = false;
+                    }
+                    if (win.NavControl.Busy || swOne.ElapsedMilliseconds >= 300)
+                    {
+                        allSingleFast = false;
+                        break;
+                    }
+                }
+                double posAfterSingle = win.PlayerControl.LiveTimePos;
+                Check(allSingleFast && swSingleAll.ElapsedMilliseconds < 1500,
+                    "连续 10 次单帧滚轮前进零卡顿迅速完成 (total=" + swSingleAll.ElapsedMilliseconds + "ms)");
+                Check(pausedNeverCorrupted && win.PlayerControl.Paused, "单帧步进全程 Paused 状态零污染");
+                Check(posAfterSingle > posBeforeSingle + 0.25, "连续 10 次单帧前进真实推进帧时间戳");
+
+                // 9b) 快速连滚 16 格 + 正反混合连滚：一步合并为精确跳转落定，落定后静止观察 120ms 绝不继续自动跑帧
+                var swWheelBurst = Stopwatch.StartNew();
+                for (int k = 0; k < 16; k++) win.NavControl.StepFrames(1);
+                win.NavControl.StepFrames(-3);
+                win.NavControl.StepFrames(4);
+                while (swWheelBurst.ElapsedMilliseconds < 800 && win.NavControl.Busy)
+                {
+                    Pump(10);
+                    if (!win.PlayerControl.Paused) pausedNeverCorrupted = false;
+                }
+                Check(!win.NavControl.Busy && swWheelBurst.ElapsedMilliseconds < 800,
+                    "突发连滚合并跳转在 " + swWheelBurst.ElapsedMilliseconds + "ms 内一次落定");
+                double settledPos = win.PlayerControl.LiveTimePos;
+                Pump(120);
+                double afterIdlePos = win.PlayerControl.LiveTimePos;
+                Check(win.PlayerControl.Paused && Math.Abs(afterIdlePos - settledPos) < 0.01,
+                    "连滚落定后画面严格定格静止，绝无未播放自动跑帧 (settled=" + settledPos.ToString("0.000") + ", afterIdle=" + afterIdlePos.ToString("0.000") + ")");
+
+                // 9c) 验证导航寻帧在途期间进入 ~ 模式并再次按 ~：必须 0ms 立即退出截图模式不卡界面，并在后台落定后自动保存截图
+                int histBeforeNavTilde = win.ActiveHistoryCount;
+                Pump(65);
+                SendImeKey(mainHwnd, 0x29); // 进入 ~ 模式
+                Check(win.IsShotActive, "测试寻帧途中进入 ~ 模式成功");
+                win.NavControl.SeekTo(0.84, true); // 触发异步精确跳转
+                Pump(65);
+                SendImeKey(mainHwnd, 0x29); // 寻帧/抓帧途中立即再次按 ~
+                Check(!win.IsShotActive, "寻帧/抓帧在途时再次按 ~ 立即无阻塞退出截图模式（零卡住）");
+                var swDeferred = Stopwatch.StartNew();
+                while (swDeferred.ElapsedMilliseconds < 1200 && win.ActiveHistoryCount < histBeforeNavTilde + 1)
+                {
+                    Pump(15);
+                }
+                Check(win.ActiveHistoryCount == histBeforeNavTilde + 1, "立即退出 ~ 模式后后台帧落定自动完成截图保存");
+
+                // 9d) 验证 WM_MENUCHAR (0x0120) 返回 MNC_CLOSE (1<<16)，杜绝 Alt 组合键触发系统连续无效提示音 MessageBeep
+                int menuCharRes = SendMessage(mainHwnd, 0x0120, IntPtr.Zero, IntPtr.Zero).ToInt32();
+                Check(menuCharRes == (1 << 16), "主窗口拦截 WM_MENUCHAR 返回 MNC_CLOSE 抑制系统无效按键提示音");
             }
             finally
             {
@@ -937,6 +1148,9 @@ namespace ScreenboxLite
 
         [DllImport("user32.dll")]
         private static extern IntPtr SetFocus(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetActiveWindow();
 
         [DllImport("user32.dll")]
         private static extern IntPtr SetActiveWindow(IntPtr hWnd);

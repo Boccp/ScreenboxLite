@@ -22,6 +22,8 @@ namespace ScreenboxLite.Ui
 
         private List<string> _folderVideos = new List<string>();
         private int _videoIndex = -1;
+        private int _playlistLoadGen;
+        private bool _playlistReady;
 
         private bool _scrubbing;
         private bool _wasPlayingBeforeScrub;
@@ -76,7 +78,8 @@ namespace ScreenboxLite.Ui
             {
                 try
                 {
-                    _player.Initialize(_videoHost.Hwnd);
+                    bool startSilent = _settings.VolumeZeroLocked || _settings.IsMuted || _settings.Volume <= 0.001;
+                    _player.Initialize(_videoHost.Hwnd, startSilent);
                     ApplyVolumeToPlayer();
                     _videoHost.DisableChildInput();
                 }
@@ -91,6 +94,16 @@ namespace ScreenboxLite.Ui
             };
             Closing += (s, e) =>
             {
+                if (HasPendingAsyncCaptures)
+                {
+                    FlushDeferredExitCapturesOnNavSettled();
+                    var swDrain = Stopwatch.StartNew();
+                    while (HasPendingAsyncCaptures && swDrain.ElapsedMilliseconds < 400)
+                    {
+                        Dispatcher.Invoke(DispatcherPriority.Background, new Action(() => { }));
+                        System.Threading.Thread.Sleep(10);
+                    }
+                }
                 _settings.Save();
                 CloseHistoryPopup();
                 _hoverPopup.IsOpen = false;
@@ -129,18 +142,50 @@ namespace ScreenboxLite.Ui
         public void LoadVideo(string path)
         {
             if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;
+            CancelPendingExitCapture();
             if (_shotActive) ExitScreenshotMode();
             ReleaseFrozenBuffers();
             ResetMirrorOnFileChange();
             try
             {
                 string full = Path.GetFullPath(path);
-                _folderVideos = Playlist.GetPlaylistForVideo(full);
-                _videoIndex = _folderVideos.FindIndex(f => string.Equals(f, full, StringComparison.OrdinalIgnoreCase));
-                if (_videoIndex < 0)
+
+                // 若当前已就绪的目录列表已包含目标视频（如 PageUp/PageDown 同目录切集），直接 O(1) 复用，无需重扫目录
+                int existingIdx = _playlistReady
+                    ? _folderVideos.FindIndex(f => string.Equals(f, full, StringComparison.OrdinalIgnoreCase))
+                    : -1;
+                int gen = System.Threading.Interlocked.Increment(ref _playlistLoadGen);
+                if (existingIdx >= 0)
                 {
-                    _folderVideos.Insert(0, full); // 扩展名不在列表中的文件也允许播放
+                    _videoIndex = existingIdx;
+                }
+                else
+                {
+                    _playlistReady = false;
+                    _folderVideos = new List<string> { full };
                     _videoIndex = 0;
+                    System.Threading.ThreadPool.QueueUserWorkItem(_ =>
+                    {
+                        List<string> resolved;
+                        try { resolved = Playlist.GetPlaylistForVideo(full); }
+                        catch { resolved = new List<string> { full }; }
+                        if (gen != _playlistLoadGen) return;
+                        Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+                        {
+                            if (gen != _playlistLoadGen) return;
+                            int idx = resolved.FindIndex(f => string.Equals(f, full, StringComparison.OrdinalIgnoreCase));
+                            if (idx < 0)
+                            {
+                                resolved.Insert(0, full);
+                                idx = 0;
+                            }
+                            _folderVideos = resolved;
+                            _videoIndex = idx;
+                            _playlistReady = true;
+                            if (_playlistCounterText != null)
+                                _playlistCounterText.Text = string.Format("{0} / {1}", _videoIndex + 1, _folderVideos.Count);
+                        }));
+                    });
                 }
 
                 _nav.Reset();
@@ -172,15 +217,39 @@ namespace ScreenboxLite.Ui
 
         private void SwitchNeighbor(int delta)
         {
+            if (!_playlistReady && _player != null && !string.IsNullOrEmpty(_player.CurrentPath))
+            {
+                // 用户在刚打开视频首帧瞬间立即按了切集键：按需同步补齐一次当前列表
+                try
+                {
+                    string cur = _player.CurrentPath;
+                    List<string> resolved = Playlist.GetPlaylistForVideo(cur);
+                    int idx = resolved.FindIndex(f => string.Equals(f, cur, StringComparison.OrdinalIgnoreCase));
+                    if (idx < 0) { resolved.Insert(0, cur); idx = 0; }
+                    _folderVideos = resolved;
+                    _videoIndex = idx;
+                    _playlistReady = true;
+                }
+                catch { }
+            }
             if (_folderVideos.Count <= 1 || _videoIndex < 0)
             {
                 ShowToast("当前目录没有其他视频");
                 return;
             }
-            int next = (_videoIndex + delta + _folderVideos.Count) % _folderVideos.Count;
-            string path = _folderVideos[next];
-            LoadVideo(path);
-            ShowToast((delta > 0 ? "下一个：" : "上一个：") + Path.GetFileName(path));
+            int count = _folderVideos.Count;
+            for (int attempt = 0; attempt < count; attempt++)
+            {
+                int next = ((_videoIndex + delta * (attempt + 1)) % count + count) % count;
+                string candidate = _folderVideos[next];
+                if (!string.IsNullOrEmpty(candidate) && File.Exists(candidate))
+                {
+                    LoadVideo(candidate);
+                    ShowToast((delta > 0 ? "下一个：" : "上一个：") + Path.GetFileName(candidate));
+                    return;
+                }
+            }
+            ShowToast("当前目录没有其他可用视频");
         }
 
         private void OnFileLoaded()
@@ -288,6 +357,7 @@ namespace ScreenboxLite.Ui
         {
             UpdateTimeUi(true);
             if (_shotActive) RefreshFrozenFrameAsync();
+            FlushDeferredExitCapturesOnNavSettled();
             Action after = _afterSettled;
             _afterSettled = null;
             if (after != null) after();
@@ -443,6 +513,8 @@ namespace ScreenboxLite.Ui
         private void ApplyVolumeToPlayer()
         {
             bool locked = _settings.VolumeZeroLocked;
+            bool silent = locked || _settings.IsMuted || _settings.Volume <= 0.001;
+            _player.SetAudioTrackEnabled(!silent);
             _player.SetVolume(locked ? 0 : _settings.Volume);
             _player.SetMute(locked || _settings.IsMuted);
         }
